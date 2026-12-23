@@ -1300,7 +1300,7 @@ async function liveMode(want) {
   if (want && !live) {
     toast(X('Preparing the house (up to half a minute the first time) ...', 'Preparando a casa (até meio minuto na primeira vez) ...'), 60000);
     try {
-      live = await (liveLoading ??= Promise.all([import('./live.js?v=1'), fetch('data/live.json').then(r => { if (!r.ok) throw new Error(r.status); return r.json(); })]).then(([m, H]) => m.createLive({
+      live = await (liveLoading ??= Promise.all([import('./live.js?v=2'), fetch('data/live.json').then(r => { if (!r.ok) throw new Error(r.status); return r.json(); }).then(async H => { if (H.wind) H.windField = await fetch('data/wind.json').then(r => r.ok ? r.json() : null).catch(() => null); return H; })]).then(([m, H]) => m.createLive({
         scene, camera, renderer, meshes, around: AROUND, zoneMeshes, zoneNames, roomOf, S, hemi, $, m2t, srgb, ramp, textSprite, setSprite, X, nf, rn, dateOf, fmtHour, compassOf, refresh, lang: () => LANG, legend: setLegend, leave: () => liveMode(false), sheetOpen, changed: () => cmp?.liveChanged(), embed: EMBED,
         comfort: () => { const h = clamp((Math.floor(S.doy) - 1) * 24 + Math.floor(S.hour), 0, 8759); return [hourly.lo80[h], hourly.hi80[h]]; } }, H)));
     } catch (e) {

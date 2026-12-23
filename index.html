@@ -122,7 +122,7 @@
 </style>
 <script type="importmap">{ "imports": { "three": "./vendor/three.module.min.js" } }</script>
 <!-- start every download at once: the module graph and the three data files (the page code fetches the data only after the modules have loaded) -->
-<link rel="modulepreload" href="./vendor/three.module.min.js"><link rel="modulepreload" href="./vendor/OrbitControls.js"><link rel="modulepreload" href="./app.js?v=10">
+<link rel="modulepreload" href="./vendor/three.module.min.js"><link rel="modulepreload" href="./vendor/OrbitControls.js"><link rel="modulepreload" href="./app.js?v=11">
 <link rel="preload" as="fetch" crossorigin href="data/geometry.json"><link rel="preload" as="fetch" crossorigin href="data/hourly.json"><link rel="preload" as="fetch" crossorigin href="data/static.json"><link rel="preload" as="fetch" crossorigin href="data/engine_models.json">
 
 </head>
@@ -218,6 +218,6 @@
 <div id="toast" class="panel hide" role="alert"></div>
 <div id="welcome" class="panel hide"><span data-pt="Esta é a casa em 3D: arraste para girar. Em <b>Resultados</b> estão os números de cada ambiente; em <b>Ar ao vivo</b> você abre portas e janelas e vê o ar e a temperatura mudarem.">This is the house in 3D: drag to turn it. <b>Results</b> has the numbers of each room; in <b>Live air</b> you open doors and windows and watch the air and the temperature change.</span><button id="welcomeX">✕</button></div>
 <div id="legend" class="panel"><div id="legendTitle" class="small"></div><div id="bar"></div><div id="legendScale" class="small mut"></div><div id="legendNote" class="small mut"></div></div>
-<script type="module" src="./app.js?v=10"></script>
+<script type="module" src="./app.js?v=11"></script>
 </body>
 </html>

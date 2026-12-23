@@ -1,11 +1,14 @@
 // The air inside every room of the live mode, simulated in three dimensions on a coarse grid (cells of about 25 cm), in its own thread.
 // The flow that enters and leaves by each opening, and the temperatures, come from live_solver.js; here is what the air does in between: jets from the
 // windows, warm air rising from people and the stove, cold air falling from the air conditioner, the swirl of a fan.
-// Method: incompressible Navier-Stokes with buoyancy (Boussinesq) on a staggered grid, semi-Lagrangian advection, pressure projection (Gauss-Seidel).
+// Method: incompressible Navier-Stokes with buoyancy (Boussinesq) on a staggered grid, semi-Lagrangian advection of the speeds, pressure projection (Gauss-Seidel);
+// the heat goes from cell to cell by finite volumes (van Leer limiter), so none is made or lost on the way.
 // Turbulence: eddy viscosity 0.0387 x speed x distance to the nearest wall (zero-equation model for rooms, Chen and Xu 1998). Furniture is solid.
-// Checked against the laser measurements of the IEA Annex 20 room (Nielsen 1990), see webapp/web/e2e/live-viewer.spec.ts. It is not a wind-tunnel-grade CFD.
+// Checked against two rooms that were measured (webapp/web/e2e/live-viewer.spec.ts): the IEA Annex 20 room (Nielsen 1990, laser) for the speeds, and an office at the
+// MIT with two people, two computers and six lamps (Yuan, Chen and others 1999) for the temperatures. It is not a wind-tunnel-grade CFD.
+// Outside, the wind is the one of the CFD of the house (windGrid, windOver); without a CFD, a quick simulation of the same kind (OutsideAir).
 
-const RHO_CP = 1.18 * 1006, G_T = 9.81 / 298, H_WALL = 3;          // H_WALL: W/m2K between a wall and the air cell that touches it
+const AIR_D = 2.2e-5, RHO_CP = 1.18 * 1006, G_T = 9.81 / 298, H_WALL = 3;          // H_WALL: W/m2K between a wall and the air cell that touches it
 const clamp = (x, a, b) => x < a ? a : x > b ? b : x;
 const inPoly = (poly, x, y) => { let c = false; for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) { const [xi, yi] = poly[i], [xj, yj] = poly[j]; if ((yi > y) !== (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi) c = !c; } return c; };
 
@@ -114,23 +117,21 @@ export class RoomAir {
   }
 
   step(dt) {
-    const g = this.g, { nu, nv, nw, n2, du, dv, dw } = g, { U, V, W, T } = this;
+    const g = this.g, { nu, nv, nw, n2, du, dv, dw } = g, { U, V, W } = this;
+    this.carry(dt);
     // ---- advection: where did the air of each point come from?
     const back = (x, y, z) => { const [a, b, c] = this.velocity(x, y, z); return [x - dt * a / du, y - dt * b / dv, z - dt * c / dw]; };
-    this.U2.set(U); this.V2.set(V); this.W2.set(W); this.T2.set(T);
+    this.U2.set(U); this.V2.set(V); this.W2.set(W);
     for (const cell of g.air) {
       const k = Math.floor(cell / n2), c = cell - k * n2, i = c % nu, j = (c - i) / nu; let q;
       if (g.is(i + 1, j, k)) { q = back(i + 1, j + 0.5, k + 0.5); this.U2[(k * nv + j) * (nu + 1) + i + 1] = this.sample(U, nu + 1, nv, nw, q[0], q[1] - 0.5, q[2] - 0.5); }
       if (g.is(i, j + 1, k)) { q = back(i + 0.5, j + 1, k + 0.5); this.V2[(k * (nv + 1) + j + 1) * nu + i] = this.sample(V, nu, nv + 1, nw, q[0] - 0.5, q[1], q[2] - 0.5); }
       if (g.is(i, j, k + 1)) { q = back(i + 0.5, j + 0.5, k + 1); this.W2[(k + 1) * n2 + c] = this.sample(W, nu, nv, nw + 1, q[0] - 0.5, q[1] - 0.5, q[2]); }
-      q = back(i + 0.5, j + 0.5, k + 0.5); const ci = Math.floor(q[0]), cj = Math.floor(q[1]), ck = clamp(Math.floor(q[2]), 0, nw - 1);
-      this.T2[k * n2 + c] = g.is(ci, cj, ck) ? this.sampleT(q[0] - 0.5, q[1] - 0.5, q[2] - 0.5, T[k * n2 + c]) : T[k * n2 + c];
     }
-    [this.U, this.U2, this.V, this.V2, this.W, this.W2, this.T, this.T2] = [this.U2, this.U, this.V2, this.V, this.W2, this.W, this.T2, this.T];
+    [this.U, this.U2, this.V, this.V2, this.W, this.W2] = [this.U2, this.U, this.V2, this.V, this.W2, this.W];
     this.mix(dt);
     // ---- heat: openings, surfaces, people and machines
-    const A = this.T, vol = du * dv * dw, heat = (q, w) => { A[q] += clamp(w * dt / (RHO_CP * vol), -1.5, 1.5); };
-    for (const p of this.ports) { const fix = p.alongU ? this.fixU : this.fixV, size = p.alongU ? (nu + 1) * nv : nu * (nv + 1); for (const f of p.faces) for (let k = 0; k < nw; k++) { const v = fix.get(k * size + f.f); if (v && v.v * p.sgn < 0) A[k * n2 + f.c] += (v.T - A[k * n2 + f.c]) * Math.min(1, Math.abs(v.v) * dt / (p.alongU ? du : dv)); } }
+    const A = this.T, vol = du * dv * dw, heat = (q, w) => { A[q] += clamp(w * dt / (RHO_CP * vol), -6, 6); };
     const hw = H_WALL * dt / RHO_CP;
     for (const c of g.cells) {
       const i = c % nu, j = (c - i) / nu; if (!g.free[c] || !g.free[(nw - 1) * n2 + c]) continue; A[c] += (this.surf.floor - A[c]) * hw / dw; const top = (nw - 1) * n2 + c; A[top] += (this.surf.ceiling - A[top]) * hw / dw;
@@ -138,7 +139,9 @@ export class RoomAir {
     }
     const { mid, wall, stove } = this.spots, gr = this.gear;
     for (let p = 0; p < gr.people; p++) { const c = this.around(mid, p); for (let k = 1; k < Math.min(5, nw); k++) heat(k * n2 + c, 10); }
-    if (gr.stove) heat(Math.min(3, nw - 1) * n2 + stove, 600 * gr.stove);
+    for (const s of gr.sources || []) { const c = g.at(...s.c); if (c < 0) continue; const ks = []; for (let k = 0; k < nw; k++) if (g.free[k * n2 + c] && g.r.z0 + (k + 1) * dw > s.z[0] && g.r.z0 + k * dw < s.z[1]) ks.push(k); if (!ks.length) for (let k = 0; k < nw; k++) if (g.free[k * n2 + c] && g.r.z0 + k * dw >= s.z[1] - dw) { ks.push(k); break; } for (const k of ks) heat(k * n2 + c, s.W / ks.length); }      // anything else that warms the air: {c: [x, y], z: [bottom, top], W}
+    if (gr.stove) for (let k = 3; k < Math.min(5, nw); k++) heat(k * n2 + stove, 300 * gr.stove);      // pan and flame: the first half metre above the counter
+    if (gr.device) for (let k = 2; k < 4; k++) if (g.free[k * n2 + wall]) heat(k * n2 + wall, 50 * gr.device);      // a TV or computer, about 100 W of it straight to the air
     if (gr.cooling > 0) { const k = nw - 2, i = wall % nu, j = (wall - i) / nu, m = mid % nu, mj = (mid - m) / nu, di = Math.sign(m - i) * (Math.abs(m - i) >= Math.abs(mj - j)), dj = di ? 0 : Math.sign(mj - j);      // a jet of cold air, up on the wall, blowing into the room
       for (let s = -1; s <= 1; s++) { const x = i + (di ? 0 : s), y = j + (di ? s : 0); if (!g.is(x, y, k)) continue; heat(k * n2 + y * nu + x, -gr.cooling / 3); if (di && g.is(x + di, y, k)) this.U[(k * nv + y) * (nu + 1) + x + (di > 0 ? 1 : 0)] = 2.2 * di; if (dj && g.is(x, y + dj, k)) this.V[(k * (nv + 1) + y + (dj > 0 ? 1 : 0)) * nu + x] = 2.2 * dj; } }
     let s = 0; for (const q of g.air) s += A[q]; const off = (this.mean - s / g.air.length) * Math.min(1, dt * 0.5);      // the heat balance of the room belongs to the network: only the pattern is calculated here
@@ -159,17 +162,33 @@ export class RoomAir {
         G[m] = here + e * (ax * (at(i + 1, j, k, 1) + at(i - 1, j, k, -1)) + ay * (at(i, j + 1, k, nx) + at(i, j - 1, k, -nx)) + az * (at(i, j, k + 1, nx * ny) + at(i, j, k - 1, -nx * ny)));
       }
     };
-    this.speed ??= new Float32Array(g.n); const { U, V, W } = this;
-    for (const q of g.air) { const k = Math.floor(q / n2), c = q - k * n2, i = c % nu, j = (c - i) / nu, a = (k * nv + j) * (nu + 1) + i, b = (k * (nv + 1) + j) * nu + i; this.speed[q] = Math.hypot(U[a] + U[a + 1], V[b] + V[b + nu], W[q] + W[q + n2]) / 2; }
+    this.speed ??= new Float32Array(g.n); this.eddy ??= new Float32Array(g.n); const { U, V, W } = this;
+    for (const q of g.air) { const k = Math.floor(q / n2), c = q - k * n2, i = c % nu, j = (c - i) / nu, a = (k * nv + j) * (nu + 1) + i, b = (k * (nv + 1) + j) * nu + i; this.speed[q] = Math.hypot(U[a] + U[a + 1], V[b] + V[b + nu], W[q] + W[q + n2]) / 2; this.eddy[q] = 0.03874 / 0.9 * this.speed[q] * this.wallDist[q]; }
     this.U2.set(U); this.V2.set(V); this.W2.set(W); run(U, this.U2, nu + 1, nv, nw, [1, 0, 0]); run(V, this.V2, nu, nv + 1, nw, [0, 1, 0]); run(W, this.W2, nu, nv, nw + 1, [0, 0, 1]);
     [this.U, this.U2, this.V, this.V2, this.W, this.W2] = [this.U2, this.U, this.V2, this.V, this.W2, this.W];
   }
-  around(c, p) { const g = this.g, i = c % g.nu, j = (c - i) / g.nu, [x, y] = [[2, 0], [-2, 0], [0, 2], [0, -2], [2, 2], [-2, -2], [2, -2], [-2, 2]][p % 8]; return g.open.includes((j + y) * g.nu + i + x) && g.has(i + x, j + y) ? (j + y) * g.nu + i + x : c; }
-  sampleT(x, y, z, own) {                                   // as sample(), cells outside the room count as the cell itself
-    const g = this.g, { nu, nw, n2 } = g, i = Math.floor(x), j = Math.floor(y), a = x - i, b = y - j; z = clamp(z, 0, nw - 1.001); const k = z | 0, c = z - k; let s = 0;
-    for (let dj = 0; dj < 2; dj++) for (let di = 0; di < 2; di++) { const wgt = (di ? a : 1 - a) * (dj ? b : 1 - b); if (!wgt) continue; const q = (j + dj) * nu + i + di; s += wgt * ((1 - c) * (g.is(i + di, j + dj, k) ? this.T[k * n2 + q] : own) + c * (g.is(i + di, j + dj, k + 1) ? this.T[(k + 1) * n2 + q] : own)); }
-    return s;
+  /** Heat carried by the air from cell to cell and mixed by turbulence. What leaves a cell enters the next one, so warm air can neither appear nor vanish on the way. */
+  carry(dt) {
+    const g = this.g, { nu, nv, nw, n2, du, dv, dw } = g, { U, V, W } = this, T = this.T, D = this.T2, eddy = this.eddy; let fastest = 0;
+    for (const q of g.air) { const k = (q / n2) | 0, c = q - k * n2, i = c % nu, j = (c - i) / nu, u = (k * nv + j) * (nu + 1) + i, v = (k * (nv + 1) + j) * nu + i, e = 2 * ((eddy ? eddy[q] : 0) + AIR_D); fastest = Math.max(fastest, (Math.max(U[u + 1], 0) - Math.min(U[u], 0)) / du + (Math.max(V[v + nu], 0) - Math.min(V[v], 0)) / dv + (Math.max(W[q + n2], 0) - Math.min(W[q], 0)) / dw + e / (du * du) + e / (dv * dv) + e / (dw * dw)); }
+    const steps = Math.min(12, Math.max(1, Math.ceil(fastest * dt / 0.8))), h = dt / steps, most = 0.8 / steps / 6;
+    const face = (a, b, s, v, d, inside0, inside1) => {     // between cell a and the next one b, s cells apart; v: speed from a to b; van Leer limiter
+      const Ta = T[a], Tb = T[b], up = v > 0 ? (inside0 ? Ta - T[a - s] : 0) : (inside1 ? Tb - T[b + s] : 0), dn = v > 0 ? Tb - Ta : Ta - Tb, lim = up * dn > 0 ? up * dn / (up + dn) : 0, at = (v > 0 ? Ta : Tb) + lim * (1 - Math.min(1, Math.abs(v) * h / d));
+      const x = h / d, mixing = Math.min(most * steps, x / d * (AIR_D + (eddy ? (eddy[a] + eddy[b]) / 2 : 0))) * (Tb - Ta); D[a] += -x * v * (at - Ta) + mixing; D[b] += x * v * (at - Tb) - mixing;
+    };
+    for (let n = 0; n < steps; n++) {
+      D.fill(0);
+      for (const q of g.air) {
+        const k = (q / n2) | 0, c = q - k * n2, i = c % nu, j = (c - i) / nu;
+        if (g.is(i + 1, j, k)) face(q, q + 1, 1, U[(k * nv + j) * (nu + 1) + i + 1], du, g.is(i - 1, j, k), g.is(i + 2, j, k));
+        if (g.is(i, j + 1, k)) face(q, q + nu, nu, V[(k * (nv + 1) + j + 1) * nu + i], dv, g.is(i, j - 1, k), g.is(i, j + 2, k));
+        if (g.is(i, j, k + 1)) face(q, q + n2, n2, W[q + n2], dw, g.is(i, j, k - 1), g.is(i, j, k + 2));
+      }
+      for (const p of this.ports) { const fix = p.alongU ? this.fixU : this.fixV, size = p.alongU ? (nu + 1) * nv : nu * (nv + 1); for (const f of p.faces) for (let k = 0; k < nw; k++) { const v = fix.get(k * size + f.f); if (v && v.v * p.sgn < 0) D[k * n2 + f.c] += (v.T - T[k * n2 + f.c]) * Math.min(1, Math.abs(v.v) * h / (p.alongU ? du : dv)); } }
+      for (const q of g.air) T[q] += D[q];
+    }
   }
+  around(c, p) { const g = this.g, i = c % g.nu, j = (c - i) / g.nu, [x, y] = [[2, 0], [-2, 0], [0, 2], [0, -2], [2, 2], [-2, -2], [2, -2], [-2, 2]][p % 8]; return g.open.includes((j + y) * g.nu + i + x) && g.has(i + x, j + y) ? (j + y) * g.nu + i + x : c; }
   project(iterations) {                                     // pressure that leaves every cell with as much air in as out
     const g = this.g, { nu, nv, nw, n2, du, dv, dw } = g, { U, V, W, P } = this, ax = 1 / (du * du), ay = 1 / (dv * dv), az = 1 / (dw * dw), over = 1.7;
     if (!this.nb) {                                         // neighbours of every cell, once; -1 = wall
@@ -201,7 +220,25 @@ export class RoomAir {
   }
 }
 
-/** The wind around the house: the same method on cells of half a metre, in a box a few metres larger than the house.  The house, the neighbours and the lot walls are solid.
+/** The wind around the house of the CFD (data/wind.json, written by tools/live_house.py): its grid, with nothing inside the rooms.  outline: [{poly, z: [bottom, top]}] */
+export function windGrid(data, outline) {
+  const [x0, y0, z0, x1, y1, z1] = data.box, [nx, ny, nz] = data.n, g = new RoomGrid({ poly: [[x0, y0], [x1, y0], [x1, y1], [x0, y1]], h: z1 - z0, z0, cell: Math.max(x1 - x0, y1 - y0) });
+  Object.assign(g, { nu: nx, nv: ny, nw: nz, du: (x1 - x0) / nx, dv: (y1 - y0) / ny, dw: (z1 - z0) / nz, n2: nx * ny, n: nx * ny * nz, inside: new Uint8Array(nx * ny).fill(1), free: new Uint8Array(nx * ny * nz) });
+  const raw = atob(data.U), U = g.U = new Int8Array(raw.length); for (let i = 0; i < raw.length; i++) U[i] = raw.charCodeAt(i); g.dirs = data.dirs;
+  for (let q = 0; q < g.n; q++) {
+    let air = 0; for (let d = 0; d < g.dirs.length; d++) air += U[3 * (d * g.n + q)] !== -128; if (air * 2 <= g.dirs.length) continue;      // the mesh is turned with the wind, so the edge of a wall may differ from one direction to the next
+    const [x, y] = g.centre(q % g.n2), z = z0 + (Math.floor(q / g.n2) + 0.5) * g.dw; if (!outline.some(r => z > r.z[0] && z < r.z[1] && inPoly(r.poly, x, y))) g.free[q] = 1;
+  }
+  g.cells = Array.from({ length: g.n2 }, (_, c) => c); g.open = g.cells; g.air = []; for (let q = 0; q < g.n; q++) if (g.free[q]) g.air.push(q); return g;
+}
+/** The air outside for a wind of v m/s at the weather station that comes from `from` degrees: like RoomAir.field(). */
+export function windOver(g, v, from) {
+  const D = g.dirs, m = D.length, step = 360 / m, a = (((from - D[0]) % 360 + 360) % 360) / step, i = Math.floor(a) % m, f = a - Math.floor(a), o = new Float32Array(4 * g.n), local = v / 100 * (270 / 10) ** 0.14 * (10 / 370) ** 0.22;      // station -> 10 m above a suburb, as EnergyPlus does
+  for (const q of g.air) for (let c = 0; c < 3; c++) { const p = g.U[3 * (i * g.n + q) + c], r = g.U[3 * ((i + 1) % m * g.n + q) + c]; o[4 * q + c] = local * ((p === -128 ? 0 : p) * (1 - f) + (r === -128 ? 0 : r) * f); }
+  return o;
+}
+
+/** The wind around the house when there is no CFD: the same method on cells of half a metre, in a box a few metres larger than the house.  The house, the neighbours and the lot walls are solid.
  *  outline: floor plans of the rooms [{poly, z: [bottom, top]}]; solids: neighbours and walls (solidsOf). */
 export class OutsideAir extends RoomAir {
   constructor(outline, solids, margin = 4) {

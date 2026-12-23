@@ -27,8 +27,27 @@ export const shutterOf = (H, o) => H.shutters[o.shutter || H.default_shutter];
 
 /** Things in a room that heat, cool or move its air. W: heat given to the room; a fan only makes people feel cooler. */
 export const GEAR = { person: 70, stove: 1000, device: 150, fan: 50, fanFeel: 1.6 };      // person: sensible heat, seated (ASHRAE); stove: one burner and its pan (assumption); device: a TV or a computer (assumption); fanFeel: C of extra comfort at 0.8 m/s above 25 C (ASHRAE 55)
-const VAPOUR = { person: 0.055, stove: 0.5, buffer: 5 };      // kg of water per hour: a seated person (ASHRAE), a pan boiling on one burner (assumption); buffer: walls and cloth hold some times the vapour of the air (assumption)
+const VAPOUR = { person: 0.055, stove: 0.5 };      // kg of water per hour: a seated person (ASHRAE), a pan boiling on one burner (assumption)
+// What walls, furniture and cloth hold of the vapour. Every room has one lump of material that behaves like a thick solid: the first hours only reach its skin, the days go deeper.
+// Its size is the measured moisture buffer value (NORDTEST, DTU R-126) times the area (rooms[].mb of live.json). SLICES: thickness of its nodes, in square roots of seconds of diffusion.
+const SLICES = [15, 35, 90, 250], VAPOUR_FILM = 5e7, CYCLE_FIT = 1.1;      // film: m2 s Pa/kg between air and surface (NORDTEST test conditions); fit: the four nodes give back the measured value in the 8 h / 16 h test cycle
 export const satRatio = (T, patm) => { const p = 610.94 * Math.exp(17.625 * T / (T + 243.04)); return 0.622 * p / (patm - p); };      // kg of vapour per kg of dry air at saturation (Magnus)
+const satP = T => 610.94 * Math.exp(17.625 * T / (T + 243.04)), EFFUSIVITY = CYCLE_FIT * 1e-3 / (0.00568 * satP(23) * Math.sqrt(86400));      // kg/(m2 Pa s^0.5) of a surface that buffers 1 g/(m2 %RH)
+
+/** The material of a room that takes up and gives back vapour. grams: per point of humidity in the test cycle; area: m2 exposed. */
+export class Buffer {
+  constructor(grams, area) { this.b = Math.max(grams, 0.01) * EFFUSIVITY; this.area = Math.max(area, 0.1); this.rh = null; this.k = []; }
+  /** The flow into the material over a step is g x (vapour pressure of the air) - q. ps: saturation pressure at the surfaces. */
+  prepare(dt, ps) {
+    const { b, rh } = this; let g = 0, q = 0;
+    for (let i = SLICES.length - 1; i >= 0; i--) {
+      const c = b * satP(23) * SLICES[i] / dt, G = 1 / (i ? (SLICES[i] + SLICES[i - 1]) / 2 / b : SLICES[0] / 2 / b + VAPOUR_FILM / this.area), D = c + (g + G) * ps, known = (c * rh[i] + q) / D;
+      this.k[i] = [G / D, known]; q = G * ps * known; g = G * (1 - G * ps / D);
+    }
+    return [g, q];
+  }
+  finish(pv, ps) { for (let i = 0; i < SLICES.length; i++) { this.rh[i] = this.k[i][0] * pv + this.k[i][1]; pv = this.rh[i] * ps; } }
+}
 export const noGear = H => H.rooms.map(() => ({ people: 0, stove: 0, device: 0, fan: false, ac: false, set: 24 }));
 export const acPower = area => [2640, 3520, 5280, 7030].find(w => w >= area * 176) || 7030;      // W of cooling: the split unit sold for the floor area (600 BTU/h per m2)
 
@@ -68,10 +87,11 @@ export class LiveHouse {
     this.floorArea = new Float64Array(n);
     H.elements.forEach(e => { if (e.floor) this.floorArea[e.z] += e.a; });
     this.hum = new Float64Array(n);              // kg of vapour per kg of air in every room (only with the dew point of the weather, live.json schema 2)
+    this.buffers = H.rooms.map(r => new Buffer(...(r.mb || [3 * r.area, 4 * r.area])));
     this.capAir = H.rooms.map(r => r.area * r.h * 1.2 * CP_AIR * (r.attic ? 1 : AIR_CAP));
   }
 
-  clone() { const c = new LiveHouse(this.H); c.p.set(this.p); c.Ta.set(this.Ta); c.hum.set(this.hum); c.Ts.set(this.Ts); c.T = this.T.map(x => x.slice()); c.surfIn = [...this.surfIn]; c.surfOut = [...this.surfOut]; c.t = this.t; return c; }
+  clone() { const c = new LiveHouse(this.H); c.p.set(this.p); c.Ta.set(this.Ta); c.hum.set(this.hum); c.Ts.set(this.Ts); this.buffers.forEach((b, i) => { c.buffers[i].rh = b.rh && [...b.rh]; }); c.T = this.T.map(x => x.slice()); c.surfIn = [...this.surfIn]; c.surfOut = [...this.surfOut]; c.t = this.t; return c; }
 
   /** Weather at time t (hours of the year), straight lines in between. As in EnergyPlus the reading of an hour is that of its end; the sun is the mean of the hour, so it counts for its middle. */
   weather(t) {
@@ -241,10 +261,11 @@ export class LiveHouse {
 
   /** Water vapour of every room: what the air brings and takes, people, cooking, and what the air conditioner dries (its coil is at about 12 C). */
   vapour(dt, flows, wx, gear) {
-    const { H, n } = this, A = new Float64Array(n * n), B = new Float64Array(n);
+    const { H, n } = this, A = new Float64Array(n * n), B = new Float64Array(n), press = H.patm / 0.622;      // press: vapour pressure per kg of vapour in a kg of air
     for (let i = 0; i < n; i++) {
       if (!this.hum[i]) this.hum[i] = wx.wo;
-      const m = H.rooms[i].area * H.rooms[i].h * 1.2 * VAPOUR.buffer / dt; A[i * n + i] = m; B[i] = m * this.hum[i];
+      const m = H.rooms[i].area * H.rooms[i].h * 1.2 / dt, ps = satP(this.Ts[i]), buf = this.buffers[i];
+      buf.rh ??= SLICES.map(() => Math.min(1, this.hum[i] / satRatio(this.Ta[i], H.patm))); const [g_, q] = buf.prepare(dt, ps); A[i * n + i] = m + g_ * press; B[i] = m * this.hum[i] + q;
       const g = gear?.[i]; if (!g || H.rooms[i].attic) continue;
       B[i] += (g.people * VAPOUR.person + g.stove * VAPOUR.stove) / 3600;
       if (this.cooling[i] > 0) { const coil = satRatio(12, H.patm), air = this.cooling[i] / (CP_AIR * Math.max(this.Ta[i] - 12, 4)); if (this.hum[i] > coil) { A[i * n + i] += air; B[i] += air * coil; } }
@@ -253,7 +274,7 @@ export class LiveHouse {
       const f = flows[k]; A[o.a * n + o.a] += f.in; if (o.b < 0) { B[o.a] += f.in * wx.wo; return; }
       A[o.a * n + o.b] -= f.in; A[o.b * n + o.b] += f.out; A[o.b * n + o.a] -= f.out;
     });
-    solveLinear(A, B, n); for (let i = 0; i < n; i++) this.hum[i] = Math.min(B[i], satRatio(this.Ta[i], H.patm));
+    solveLinear(A, B, n); for (let i = 0; i < n; i++) { this.hum[i] = Math.min(B[i], satRatio(this.Ta[i], H.patm)); this.buffers[i].finish(this.hum[i] * press, satP(this.Ts[i])); }
   }
   /** Relative humidity of room i in %, null when the data have no dew point. */
   humidity(i) { return this.H.wx.dew ? 100 * Math.min(1, this.hum[i] / satRatio(this.Ta[i], this.H.patm)) : null; }
