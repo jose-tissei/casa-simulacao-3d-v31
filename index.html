@@ -6,14 +6,22 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#0b1220"><meta name="mobile-web-app-capable" content="yes">
 <style>
-  :root { --bg:#0f1720; --panel:rgba(18,26,38,.92); --line:#2b3a4f; --txt:#e8eef6; --mut:#9fb0c5; --acc:#f5b942; }
+  :root { --bg:#0f1720; --panel:rgba(18,26,38,.92); --line:#2b3a4f; --txt:#e8eef6; --mut:#9fb0c5; --acc:#f5b942; --mid:50%; --free:100vw; accent-color:var(--acc); }
   * { box-sizing: border-box; }
   html, body { margin:0; height:100%; background:#0b1220; color:var(--txt); font:13px/1.4 "Segoe UI", system-ui, sans-serif; overflow:hidden; }
   #view { position:fixed; inset:0; }
   .panel { position:fixed; background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:10px 12px; backdrop-filter: blur(4px); }
   #left { top:10px; left:10px; width:310px; max-height:calc(100% - 20px); overflow:auto; }
   #right { top:10px; right:10px; width:440px; max-height:calc(100% - 20px); overflow:auto; }
-  #legend { left:50%; transform:translateX(-50%); bottom:10px; min-width:380px; text-align:center; padding:6px 12px; }
+  #legend { left:var(--mid); transform:translateX(-50%); bottom:10px; width:min(560px, calc(var(--free) - 24px)); text-align:center; padding:6px 12px; }
+  #legendScale { display:flex; justify-content:space-between; gap:6px; } #legendScale.hard span { flex:1 1 0; min-width:0; overflow-wrap:anywhere; line-height:1.25; }
+  #liveBar { left:var(--mid); transform:translateX(-50%); top:48px; z-index:4; display:flex; flex-wrap:wrap; justify-content:center; gap:4px 12px; align-items:center; padding:6px 10px; max-width:calc(var(--free) - 24px); } #liveBar.hide { display:none; }
+  #liveBar .lbar { display:flex; flex-wrap:wrap; gap:6px; justify-content:center; } #liveBar .lstat { white-space:nowrap; font-variant-numeric:tabular-nums; }
+  #welcome, #toast { left:var(--mid); transform:translateX(-50%); z-index:8; max-width:min(460px, calc(var(--free) - 24px)); width:max-content; font-size:14px; }
+  #welcome { bottom:96px; display:flex; gap:10px; align-items:flex-start; } #welcome.hide, #toast.hide { display:none; } #toast { top:112px; border-color:var(--acc); }
+  :focus-visible { outline:2px solid #7dd3fc; outline-offset:2px; }
+  .cards { display:grid; grid-template-columns:repeat(auto-fit, minmax(120px, 1fr)); gap:6px; margin:4px 0 8px; } .card { border:1px solid #223045; border-radius:8px; padding:7px 9px; background:rgba(12,18,28,.65); }
+  .grid4 { display:grid; grid-template-columns:repeat(4, 1fr); gap:5px; margin:6px 0; } .grid4 button { padding:5px 2px; font-size:11.5px; line-height:1.25; } .grid3 { display:grid; grid-template-columns:repeat(3, 1fr); gap:5px; margin:4px 0; }
   h3 { margin:8px 0 4px; font-size:12px; letter-spacing:.06em; text-transform:uppercase; color:var(--acc); }
   h3:first-child { margin-top:0; }
   label { display:block; margin:3px 0; color:var(--txt); cursor:pointer; }
@@ -24,30 +32,30 @@
   .big { font-size:18px; font-weight:600; } .mut { color:var(--mut); } .small { font-size:11.5px; }
   table { border-collapse:collapse; width:100%; font-size:12px; } th, td { padding:3px 5px; text-align:right; border-bottom:1px solid #223045; }
   th:first-child, td:first-child { text-align:left; } th { color:var(--mut); font-weight:600; position:sticky; top:0; background:#121a26; }
-  .tabs { display:flex; gap:4px; margin-bottom:6px; } .tabs button { flex:1; } .hide { display:none; }
+  .tabs { display:flex; flex-wrap:wrap; gap:4px; margin-bottom:6px; } .tabs button { flex:1 0 auto; white-space:nowrap; } .hide { display:none; }
   .chip { display:inline-block; padding:1px 6px; border-radius:10px; font-size:11px; font-weight:600; color:#111; }
   .ok { background:#6fcf97; } .hot { background:#f2994a; } .cold { background:#56ccf2; } .na { background:#9aa5b1; }
   #bar { height:12px; border-radius:6px; margin:4px 0; } #windarrow { display:inline-block; font-size:20px; transition: transform .2s; }
   .warn { color:#f2c94c; font-size:11.5px; }
   .chip { white-space:nowrap; }
-  #toggles { position:fixed; top:8px; left:50%; transform:translateX(-50%); z-index:5; display:flex; gap:6px; }
+  #toggles { position:fixed; top:8px; left:var(--mid); transform:translateX(-50%); z-index:5; display:flex; gap:6px; }
   #toggles a { background:rgba(18,26,38,.92); border:1px solid var(--line); border-radius:6px; padding:3px 10px; font-size:12px; color:var(--acc); text-decoration:none; }
-  #toggles button.lang.on { background:#c98a12; border-color:#f5b942; color:#111; }
-  #toggles button { padding:3px 10px; font-size:12px; background:rgba(18,26,38,.92); }
-  @media (max-width: 1000px) {
-    #left { width:min(300px, 46vw); max-height:calc(100% - 60px); top:44px; font-size:12px; }
-    #right { width:min(440px, calc(54vw - 10px)); max-height:calc(100% - 60px); top:44px; font-size:12px; }
-    #legend { min-width:0; width:90vw; bottom:4px; }
-  }
+  #toggles button.lang.on, #toggles #tgLive.on, #toggles #tgLeft.on, #toggles #tgRight.on { background:#c98a12; border-color:#f5b942; color:#111; }
+  #toggles button { padding:3px 10px; font-size:12px; background:rgba(18,26,38,.92); white-space:nowrap; } #toggles a { white-space:nowrap; }
+  @media (max-width: 1250px) { #left { width:270px; } #right { width:390px; } }
   .closeSheet { display:none; }
-  /* ---- phone: the 3D view fills the screen, the two panels become bottom sheets opened from the top bar (one at a time) ---- */
-  @media (max-width: 700px) {
+  /* ---- phones, tablets, low windows: the 3D view fills the screen, the two panels become sheets opened from the top bar (one at a time); same query as phone() in app.js ---- */
+  @media (max-width: 1000px), (max-height: 500px) {
     html, body { font-size:15px; }
     #toggles { left:0; right:0; top:0; transform:none; justify-content:center; gap:4px; padding:max(6px, env(safe-area-inset-top)) 5px 6px; background:linear-gradient(rgba(11,18,32,.85), rgba(11,18,32,0)); }
-    #toggles button, #toggles a { min-height:42px; padding:4px 8px; font-size:13.5px; display:inline-flex; align-items:center; white-space:nowrap; }
-    #left, #right { left:0; right:0; top:auto; bottom:0; width:100%; max-height:66vh; border-radius:16px 16px 0 0; border-bottom:0; padding:12px 14px calc(14px + env(safe-area-inset-bottom)); z-index:6; box-shadow:0 -6px 24px rgba(0,0,0,.45); overscroll-behavior:contain; }
-    .closeSheet { display:block; margin:-2px 0 6px auto; min-width:48px; min-height:40px; font-size:18px; line-height:1; }
-    #legend { top:56px; bottom:auto; left:8px; right:8px; transform:none; width:auto; min-width:0; padding:6px 10px; z-index:4; pointer-events:none; }
+    #toggles button, #toggles a { min-height:44px; padding:4px 8px; font-size:13.5px; display:inline-flex; align-items:center; white-space:nowrap; }
+    #left, #right { left:0; right:0; top:auto; bottom:0; width:100%; max-width:680px; margin:0 auto; max-height:46vh; border-radius:16px 16px 0 0; border-bottom:0; padding:12px 14px calc(14px + env(safe-area-inset-bottom)); z-index:6; box-shadow:0 -6px 24px rgba(0,0,0,.45); overscroll-behavior:contain; }
+    .closeSheet { display:block; position:sticky; top:-12px; z-index:3; margin:-12px -14px -32px auto; min-width:52px; font-size:18px; line-height:1; border-radius:0 16px 0 10px; }
+    #legend { top:58px; bottom:auto; left:8px; right:8px; margin:0 auto; transform:none; width:auto; max-width:560px; padding:6px 10px; z-index:4; pointer-events:none; }
+    #liveBar { top:auto; left:8px; right:8px; bottom:calc(8px + env(safe-area-inset-bottom)); margin:0 auto; transform:none; max-width:560px; } #liveBar .lbar { width:100%; flex-wrap:nowrap; } #liveBar button { flex:1 1 auto; padding:4px 6px; font-size:13px; white-space:nowrap; } #liveBar select { flex:0 1 128px; min-width:0; padding:4px 2px; font-size:14px; }
+    #livePop { left:8px !important; right:8px; top:auto !important; bottom:calc(8px + env(safe-area-inset-bottom)); margin:0 auto; max-width:560px; }
+    #welcome { bottom:20px; left:12px; right:12px; margin:0 auto; transform:none; width:auto; } #toast { left:12px; right:12px; margin:0 auto; transform:none; width:auto; }
+    select { min-height:44px; font-size:15px; } .grid4 button, .grid3 button { font-size:13px; }
     #legend .small { font-size:12px; line-height:1.25; } #legend #bar { height:8px; margin:3px 0; }
     button, .tabs button, #toggles button { min-height:44px; touch-action:manipulation; }
     .row.small button { flex:1 1 40%; }
@@ -55,15 +63,21 @@
     label input[type=radio], label input[type=checkbox] { width:22px; height:22px; flex:none; margin:0; }
     input[type=range] { height:36px; }
     .small { font-size:13px; } .mut.small { font-size:13px; }
-    .tabs { overflow-x:auto; -webkit-overflow-scrolling:touch; padding-bottom:4px; scrollbar-width:none; } .tabs::-webkit-scrollbar { display:none; }
+    .tabs { flex-wrap:nowrap; overflow-x:auto; -webkit-overflow-scrolling:touch; padding-bottom:4px; scrollbar-width:none; } .tabs::-webkit-scrollbar { display:none; }
     .tabs button { flex:0 0 auto; padding:6px 14px; white-space:nowrap; }
     #right > div { overflow-x:auto; -webkit-overflow-scrolling:touch; }
     table { font-size:13px; } th, td { padding:6px 6px; }
     h3 { font-size:13px; margin-top:12px; }
     .scale { padding:8px 10px; }
   }
-  @media (max-width: 1000px) and (min-width: 701px) { #toggles button, #toggles a { min-height:36px; } #legend { left:10px; transform:none; width:calc(46vw - 10px); max-width:380px; bottom:10px; } .tabs { flex-wrap:wrap; } }
-  .badge { display:inline-block; padding:0 6px; border-radius:8px; font-size:10px; font-weight:600; color:#fff; vertical-align:middle; }
+  @media (max-width: 700px) { #toggles button.lang.on { display:none; } }
+  /* a phone lying down, or a low window: the sheets come from the right side and the house stays visible on the left */
+  @media (max-width: 1000px) and (orientation: landscape), (max-height: 500px) and (orientation: landscape) {
+    #left, #right { left:auto; right:0; top:0; bottom:0; width:min(380px, 50vw); height:100%; max-height:none; margin:0; border-radius:16px 0 0 16px; }
+    #toggles { justify-content:flex-start; right:auto; background:none; } #legend { right:auto; width:min(340px, 46vw); margin:0; } #legendNote { display:none; }
+    #liveBar { right:auto; margin:0; max-width:min(430px, 56vw); } #livePop { right:auto; width:min(388px, 46vw); margin:0; }
+  }
+  .badge { display:inline-block; padding:0 6px; border-radius:8px; font-size:11px; font-weight:600; color:#fff; vertical-align:middle; }
   .scale { border:1px solid #223045; border-radius:8px; padding:6px 8px; margin:6px 0; }
   .scale .stitle { font-weight:600; margin-bottom:2px; }
   table.bands td { text-align:left; vertical-align:top; padding:2px 4px; font-size:11.5px; }
@@ -76,18 +90,47 @@
   .mkey .mstat { color:var(--mut); margin-top:4px; line-height:1.35; }
   .mnote { border:1px solid #2b3a4f; border-radius:8px; padding:6px 8px; margin:0 0 8px; background:rgba(12,18,28,.72); font-size:11.5px; }
   .mnote summary { cursor:pointer; font-weight:600; color:var(--acc); display:flex; align-items:center; gap:6px; }
+  @media (max-width: 1000px), (max-height: 500px) { #modelNotes { margin-right:48px; } }
   .mnote .mbody { margin-top:5px; white-space:pre-line; line-height:1.4; color:var(--txt); overflow-wrap:anywhere; }
   .mnote .mbody a { color:#7dd3fc; }
+  .lrow { display:flex; gap:6px; align-items:center; justify-content:space-between; padding:4px 0; border-bottom:1px solid #223045; } .lname { min-width:0; overflow-wrap:anywhere; } .lbtn { display:flex; gap:4px; flex:none; }
+  .lbtn button, #livePop button { padding:3px 7px; font-size:12px; } .lbtn.wrap { flex-wrap:wrap; margin-top:4px; }
+  #livePop { z-index:7; } @media (min-width: 1001px) and (min-height: 501px) { #livePop { max-width:330px; } } .phead { display:flex; justify-content:space-between; gap:10px; align-items:center; } .phead button { min-width:30px; } #livePop .res { margin-top:8px; line-height:1.6; }
+  .stepper { display:inline-flex; align-items:center; gap:6px; border:1px solid var(--line); border-radius:6px; padding:0 2px; } .stepper button { min-width:28px; } .lroom { margin:8px 0; padding:7px 9px; border:1px solid #223045; border-radius:8px; background:rgba(12,18,28,.65); }
+  button.link { background:none; border:0; padding:2px 0; text-align:left; text-decoration:underline; text-decoration-color:#4b6283; text-underline-offset:3px; } tr[data-row] { cursor:pointer; } tr.sel { background:#24344b; }
+  /* the main figures (compare.js): a strip under the house, on every screen */
+  #strip { left:var(--mid); transform:translateX(-50%); bottom:calc(10px + var(--legend, 0px)); width:min(760px, calc(var(--free) - 24px)); padding:6px 8px; z-index:3; } #strip.hide { display:none; }
+  .shead { display:flex; align-items:center; justify-content:space-between; gap:6px; } .shead + .tiles { margin-top:5px; }
+  .tiles { display:grid; grid-template-columns:repeat(6, minmax(0, 1fr)); gap:5px; }
+  .tile { display:flex; flex-direction:column; align-items:flex-start; gap:0; text-align:left; background:rgba(12,18,28,.65); border:1px solid #223045; border-radius:8px; padding:4px 7px; min-width:0; min-height:0; color:var(--txt); }
+  .tile .tl { font-size:12px; color:var(--mut); line-height:1.25; } .tile .tv { font-size:16px; font-weight:700; line-height:1.25; white-space:nowrap; } .tile .td { font-size:12px; font-weight:600; line-height:1.25; white-space:nowrap; }
+  button.tile.on { background:#2a3a20; border-color:var(--acc); color:var(--txt); } button.tile:hover { background:#1b2a3d; }
+  .seg { display:flex; flex:1 1 auto; min-width:0; } .seg button { flex:1 1 auto; min-width:0; border-radius:0; border-right-width:0; padding:5px 6px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; } .seg button:first-child { border-radius:6px 0 0 6px; } .seg button:last-child { border-radius:0 6px 6px 0; border-right-width:1px; }
+  @media (max-width: 1000px), (max-height: 500px) {
+    #strip { left:8px; right:8px; margin:0 auto; transform:none; width:auto; max-width:560px; bottom:calc(8px + var(--live, 0px) + env(safe-area-inset-bottom)); padding:6px; } #strip button:not(.tile) { padding:4px 8px; font-size:13.5px; }
+    .tiles { grid-template-columns:repeat(3, minmax(0, 1fr)); } .tile { padding:5px 8px; } button.tile { min-height:44px; } .tile .tv { font-size:17px; } .tile .tl, .tile .td { font-size:12.5px; }
+  }
+  @media (max-width: 1000px) and (orientation: landscape), (max-height: 500px) and (orientation: landscape) {
+    #strip { right:auto; margin:0; width:min(340px, 46vw); } .tile { padding:3px 6px; } .tile .tv { font-size:15px; } .tile .tl, .tile .td { font-size:12px; } .shead .mut { display:none; } #cmpBtn { width:100%; } #welcome { left:8px; right:auto; bottom:8px; width:44vw; margin:0; }
+  }
+  #twin { position:fixed; border:0 solid var(--acc); pointer-events:none; background:#0b1220; box-sizing:border-box; } #twin.hide { display:block; visibility:hidden; }
+  .vtag { position:fixed; z-index:3; background:#c98a12; color:#111; font-weight:700; border-radius:6px; padding:2px 10px; pointer-events:none; } .vtag.hide { display:none; }
+  body.embed .panel, body.embed #toggles { display:none !important; }
+  select { background:#1d2b3f; color:var(--txt); border:1px solid var(--line); border-radius:6px; padding:4px 6px; font:inherit; max-width:100%; }
+  details.arch > summary { cursor:pointer; margin:10px 0 4px; font-size:12px; letter-spacing:.06em; text-transform:uppercase; color:var(--acc); }
+  @media (max-width: 1000px), (max-height: 500px) { .lrow { flex-wrap:wrap; } .lbtn button, #livePop button, button.link, summary { min-height:44px; font-size:13.5px; } .stepper button, .phead button { min-width:44px; } .mnote summary, details.arch > summary { display:flex; align-items:center; min-height:44px; } }
 </style>
 <script type="importmap">{ "imports": { "three": "./vendor/three.module.min.js" } }</script>
 <!-- start every download at once: the module graph and the three data files (the page code fetches the data only after the modules have loaded) -->
-<link rel="modulepreload" href="./vendor/three.module.min.js"><link rel="modulepreload" href="./vendor/OrbitControls.js"><link rel="modulepreload" href="./app.js?v=7">
+<link rel="modulepreload" href="./vendor/three.module.min.js"><link rel="modulepreload" href="./vendor/OrbitControls.js"><link rel="modulepreload" href="./app.js?v=10">
 <link rel="preload" as="fetch" crossorigin href="data/geometry.json"><link rel="preload" as="fetch" crossorigin href="data/hourly.json"><link rel="preload" as="fetch" crossorigin href="data/static.json"><link rel="preload" as="fetch" crossorigin href="data/engine_models.json">
 
 </head>
 <body>
-<div id="view"></div>
-<div id="toggles"><button id="tgLeft">Controles ▾</button><button id="tgRight">Resultados ▾</button><button id="langPT" class="lang">PT</button><button id="langEN" class="lang">EN</button><a id="pdfLink" href="reports/Relatorio_Casa.pdf" target="_blank" data-pt="Relatório em PDF">PDF report</a></div>
+<div id="view" role="application"></div>
+<iframe id="twin" class="hide" title="" tabindex="-1" aria-hidden="true"></iframe>
+<div id="tagA" class="vtag hide"></div><div id="tagB" class="vtag hide"></div>
+<div id="toggles"><button id="tgLeft">Controles ▾</button><button id="tgRight">Resultados ▾</button><button id="tgLive" aria-pressed="false" data-pt="Ar ao vivo">Live air</button><button id="homeBtn">⌂</button><button id="langPT" class="lang">PT</button><button id="langEN" class="lang">EN</button><a id="pdfLink" href="reports/Relatorio_Casa.pdf" target="_blank" data-pt="Relatório em PDF">PDF report</a></div>
 
 <div id="left" class="panel">
   <button class="closeSheet" aria-label="Fechar">✕</button>
@@ -101,9 +144,18 @@
     <button id="playDay" data-pt="▶ Dia">▶ Day</button><button id="playYear" data-pt="▶ Ano">▶ Year</button>
     <label class="small" style="margin:0 0 0 auto"><span data-pt="velocidade">speed</span> <input id="speed" type="range" min="1" max="10" value="4" style="width:70px"></label>
   </div>
-  <div class="row small">
+  <div class="grid4">
     <button data-p="355,12" data-pt="Sol de verão<br>21 dez">Summer sun<br>21 Dec</button><button data-p="80,12" data-pt="Equinócio<br>21 mar">Equinox<br>21 Mar</button>
     <button data-p="172,12" data-pt="Sol de inverno<br>21 jun">Winter sun<br>21 Jun</button><button data-p="264,12" data-pt="Equinócio<br>21 set">Equinox<br>21 Sep</button>
+  </div>
+
+  <h3 data-pt="Ar ao vivo">Live air</h3>
+  <button id="liveBtn" style="width:100%" aria-pressed="false" data-pt="Ver o ar andando: abrir e fechar portas, janelas, mosquiteiros e persianas">Watch the air move: open and shut doors, windows, screens and shutters</button>
+
+  <h3 data-pt="Olhar de">Look from</h3>
+  <div class="grid3 small">
+    <button data-v="front" data-pt="Rua">Street</button><button data-v="aerial" data-pt="Aérea">Aerial</button><button data-v="top" data-pt="Topo">Top</button>
+    <button data-v="east" data-pt="Lado esquerdo">Left side</button><button data-v="west" data-pt="Lado direito">Right side</button><button data-v="back" data-pt="Fundos">Back</button>
   </div>
 
   <h3 data-pt="O que mostrar nos pisos / paredes">What to show on the floors / walls</h3>
@@ -114,37 +166,35 @@
   <label><input type="radio" name="ov" value="comfort"> <span data-pt="Horas confortáveis por ano (%)">Comfortable hours per year (%)</span></label>
   <label><input type="radio" name="ov" value="cool"> <span data-pt="Custo para refrigerar no verão (R$ por ano)">Cost to cool in summer (R$ per year)</span></label>
   <label><input type="radio" name="ov" value="wall"> <span data-pt="Energia solar nas paredes e na cobertura (kWh/m²)">Wall and roof energy (kWh/m² of sun)</span></label>
-  <div class="row small" id="seasonRow"><span class="mut" data-pt="Período da energia:">Energy period:</span>
+  <div class="row small hide" id="seasonRow"><span class="mut" data-pt="Período da energia:">Energy period:</span>
     <button data-s="annual_kWh_m2" class="on" data-pt="Ano">Year</button><button data-s="summer_kWh_m2" data-pt="Verão">Summer</button><button data-s="winter_kWh_m2" data-pt="Inverno">Winter</button></div>
 
-  <div id="modelSection" class="hide">
-    <h3 data-pt="Modelo enviado aos motores">Model sent to engines</h3>
+  <h3 data-pt="Mostrar na cena">Show in the scene</h3>
+  <label><input type="checkbox" id="shadows" checked> <span data-pt="Sombras">Shadows</span></label>
+  <label><input type="checkbox" id="sunpath" checked> <span data-pt="Trajetórias do sol (21 dez / equinócio / 21 jun)">Sun paths (21 Dec / equinox / 21 Jun)</span></label>
+  <label><input type="checkbox" id="ghost" checked> <span data-pt="Ver através da cobertura e dos forros (eles ainda projetam sombra)">See through roof and ceilings (they still cast shadows)</span></label>
+  <label><input type="checkbox" id="labels" checked> <span data-pt="Nomes dos ambientes">Room labels</span></label>
+  <h3 data-pt="Vistas dos ambientes">Room views</h3>
+  <div class="row small" id="bioViewControls"></div>
+  <details id="modelSection" class="arch hide">
+    <summary data-pt="Para o arquiteto: modelo enviado aos motores">For the architect: model sent to the engines</summary>
     <label><input type="radio" name="mdl" value="ifc" checked> <span data-pt="Arquitetônico (IFC)">Architectural (IFC)</span></label>
     <label><input type="radio" name="mdl" value="ep"> <span data-pt="EnergyPlus (zonas térmicas e áticos)">EnergyPlus (thermal zones &amp; attics)</span></label>
     <label><input type="radio" name="mdl" value="rad"> <span data-pt="Radiance (luz natural e sensores)">Radiance (daylight &amp; sensors)</span></label>
     <label id="mdlCfdRow" class="hide"><input type="radio" name="mdl" value="cfd"> <span data-pt="OpenFOAM CFD (invólucro de vento)">OpenFOAM CFD (wind envelope)</span></label>
     <div id="modelKey" class="mkey hide"></div>
-  </div>
+  </details>
 
-  <h3 data-pt="Vista">View</h3>
-  <label><input type="checkbox" id="shadows" checked> <span data-pt="Sombras">Shadows</span></label>
-  <label><input type="checkbox" id="sunpath" checked> <span data-pt="Trajetórias do sol (21 dez / equinócio / 21 jun)">Sun paths (21 Dec / equinox / 21 Jun)</span></label>
-  <label><input type="checkbox" id="ghost" checked> <span data-pt="Ver através da cobertura e dos forros (eles ainda projetam sombra)">See through roof and ceilings (they still cast shadows)</span></label>
-  <label><input type="checkbox" id="labels" checked> <span data-pt="Nomes dos ambientes">Room labels</span></label>
-  <div class="row small">
-    <button data-v="front" data-pt="Rua">Street</button><button data-v="aerial" data-pt="Aérea">Aerial</button><button data-v="top" data-pt="Topo">Top</button>
-    <button data-v="east" data-pt="Lado esquerdo">Left side</button><button data-v="west" data-pt="Lado direito">Right side</button><button data-v="back" data-pt="Fundos">Back</button>
-  </div>
-  <h3 data-pt="Vistas dos ambientes">Room views</h3>
-  <div class="row small" id="bioViewControls"></div>
   <div id="hint" class="small mut" data-pt="Arraste para girar, role para ampliar, arraste com o botão direito para mover.">Drag to rotate, wheel to zoom, right-drag to move.</div>
 </div>
 
 <div id="right" class="panel">
   <button class="closeSheet" aria-label="Fechar">✕</button>
-  <details id="modelNotes" class="mnote hide" open></details>
-  <div class="tabs"><button data-tab="now" class="on" data-pt="Agora">Now</button><button data-tab="year" data-pt="Ano todo">Whole year</button><button data-tab="good" data-pt="O que é bom?">What's good?</button><button data-tab="mat" data-pt="Materiais">Materials</button><button data-tab="up" data-pt="Melhorias">Upgrades</button><button data-tab="bio" data-pt="Biofilia">Biophilia</button><button data-tab="meth" data-pt="Método">Method</button></div>
+  <details id="modelNotes" class="mnote hide"></details>
+  <div class="tabs"><button data-tab="cmp" id="cmpTab" class="hide" data-pt="Comparar">Compare</button><button data-tab="live" id="liveTab" class="hide" data-pt="Ao vivo">Live</button><button data-tab="now" class="on" data-pt="Agora">Now</button><button data-tab="year" data-pt="Ano todo">Whole year</button><button data-tab="good" data-pt="O que é bom?">What's good?</button><button data-tab="mat" data-pt="Materiais">Materials</button><button data-tab="up" data-pt="Melhorias">Upgrades</button><button data-tab="bio" data-pt="Biofilia">Biophilia</button><button data-tab="meth" data-pt="Método">Method</button></div>
 
+  <div id="tab-cmp" class="hide"></div>
+  <div id="tab-live" class="hide"></div>
   <div id="tab-now">
     <div class="row"><div><div class="mut small" data-pt="Sol">Sun</div><div id="sunInfo" class="big"></div></div>
       <div style="margin-left:auto"><div class="mut small" data-pt="Vento (de onde vem)">Wind (from)</div><div><span id="windarrow">↑</span> <b id="windInfo"></b></div></div></div>
@@ -161,7 +211,13 @@
   <div id="tab-meth" class="hide"></div>
 </div>
 
-<div id="legend" class="panel"><div id="legendTitle" class="small"></div><div id="bar"></div><div id="legendScale" class="small mut"></div></div>
-<script type="module" src="./app.js?v=7"></script>
+<div id="strip" class="panel hide"></div>
+<div id="liveBar" class="panel hide" role="group"></div>
+<div id="livePop" class="panel hide" role="dialog"></div>
+<div id="liveSay" role="status" style="position:fixed;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)"></div>
+<div id="toast" class="panel hide" role="alert"></div>
+<div id="welcome" class="panel hide"><span data-pt="Esta é a casa em 3D: arraste para girar. Em <b>Resultados</b> estão os números de cada ambiente; em <b>Ar ao vivo</b> você abre portas e janelas e vê o ar e a temperatura mudarem.">This is the house in 3D: drag to turn it. <b>Results</b> has the numbers of each room; in <b>Live air</b> you open doors and windows and watch the air and the temperature change.</span><button id="welcomeX">✕</button></div>
+<div id="legend" class="panel"><div id="legendTitle" class="small"></div><div id="bar"></div><div id="legendScale" class="small mut"></div><div id="legendNote" class="small mut"></div></div>
+<script type="module" src="./app.js?v=10"></script>
 </body>
 </html>

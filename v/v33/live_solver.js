@@ -1,0 +1,295 @@
+// Live airflow and temperature solver of the 3D viewer (no DOM and no three.js here: webapp/web/e2e/live-viewer.spec.ts runs it in Node).
+// Input: live.json (tools/live_house.py), a compact copy of the EnergyPlus model of the house.
+//   air  : multizone network. Each opening is cut in horizontal strips and the pressure difference of each strip (wind + warm air rising) drives an orifice
+//          flow, so a single door can let air in below and out above. The room pressures are the ones that balance every room (Newton).
+//   heat : every room has an air node and a surface (radiant) node; walls, floors, ceilings and roofs are lines of heat-storage nodes in between.
+
+const G = 9.81, CP_AIR = 1006, STRIPS = 6, SIGMA = 5.67e-8, RAD = Math.PI / 180;
+const H_CONV = 1.1, H_CONV_ATTIC = 1.7, H_RAD = 5.5;      // inside films, W/m2K: natural convection to the air (averages of EnergyPlus' own films for these houses), radiation to the other surfaces of the room
+const AIR_CAP = 3;                               // furniture and light things follow the air: heat capacity of the room air times this
+const rho = (T, p) => p / (287.05 * (T + 273.15));
+const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
+
+export function sunAt(doy, hour, lat, lon, tz) {        // direction to the sun in the model frame (x west, y south, z up)
+  const g = 2 * Math.PI / 365 * (doy - 1 + (hour - 12) / 24);
+  const eq = 229.18 * (0.000075 + 0.001868 * Math.cos(g) - 0.032077 * Math.sin(g) - 0.014615 * Math.cos(2 * g) - 0.040849 * Math.sin(2 * g));
+  const dec = 0.006918 - 0.399912 * Math.cos(g) + 0.070257 * Math.sin(g) - 0.006758 * Math.cos(2 * g) + 0.000907 * Math.sin(2 * g) - 0.002697 * Math.cos(3 * g) + 0.00148 * Math.sin(3 * g);
+  const ha = ((hour * 60 + eq + 4 * lon - 60 * tz) / 4 - 180) * RAD, la = lat * RAD;
+  const up = Math.sin(la) * Math.sin(dec) + Math.cos(la) * Math.cos(dec) * Math.cos(ha);
+  const west = Math.cos(dec) * Math.sin(ha), south = Math.sin(la) * Math.cos(dec) * Math.cos(ha) - Math.cos(la) * Math.sin(dec);
+  return [west, south, up];
+}
+
+/** What the openings are doing: one {open, screen, shutter} per opening of live.json. */
+export const initialState = H => H.openings.map(o => ({ open: !!o.open, screen: !!o.screen, shutter: false }));
+export const copyState = st => st.map(s => ({ ...s }));
+export const shutterOf = (H, o) => H.shutters[o.shutter || H.default_shutter];
+
+/** Things in a room that heat, cool or move its air. W: heat given to the room; a fan only makes people feel cooler. */
+export const GEAR = { person: 70, stove: 1000, device: 150, fan: 50, fanFeel: 1.6 };      // person: sensible heat, seated (ASHRAE); stove: one burner and its pan (assumption); device: a TV or a computer (assumption); fanFeel: C of extra comfort at 0.8 m/s above 25 C (ASHRAE 55)
+const VAPOUR = { person: 0.055, stove: 0.5, buffer: 5 };      // kg of water per hour: a seated person (ASHRAE), a pan boiling on one burner (assumption); buffer: walls and cloth hold some times the vapour of the air (assumption)
+export const satRatio = (T, patm) => { const p = 610.94 * Math.exp(17.625 * T / (T + 243.04)); return 0.622 * p / (patm - p); };      // kg of vapour per kg of dry air at saturation (Magnus)
+export const noGear = H => H.rooms.map(() => ({ people: 0, stove: 0, device: 0, fan: false, ac: false, set: 24 }));
+export const acPower = area => [2640, 3520, 5280, 7030].find(w => w >= area * 176) || 7030;      // W of cooling: the split unit sold for the floor area (600 BTU/h per m2)
+
+/** Free share of an opening (0 = shut: only its cracks leak). bare: without counting the insect screen. */
+export function openShare(H, o, s, bare = false) {
+  if (o.kind === 'crack') return 0;
+  if (!s.open) return o.shut_factor || 0;
+  let f = o.factor;
+  if (o.kind === 'window') f *= (s.screen && !bare ? H.screen_air : 1) * (s.shutter ? shutterOf(H, o).air : 1);
+  return f;
+}
+
+function solveLinear(A, b, n) {                  // Gauss elimination without pivoting: the matrices here are diagonally dominant
+  for (let k = 0; k < n; k++) {
+    const p = A[k * n + k];
+    for (let i = k + 1; i < n; i++) {
+      const f = A[i * n + k] / p; if (!f) continue;
+      for (let j = k + 1; j < n; j++) A[i * n + j] -= f * A[k * n + j];
+      b[i] -= f * b[k];
+    }
+  }
+  for (let i = n - 1; i >= 0; i--) { let s = b[i]; for (let j = i + 1; j < n; j++) s -= A[i * n + j] * b[j]; b[i] = s / A[i * n + i]; }
+  return b;
+}
+
+export class LiveHouse {
+  constructor(H) {
+    this.H = H; const n = this.n = H.rooms.length;
+    this.p = new Float64Array(n);                // room pressures at z = 0, relative to the outdoor air there (Pa)
+    this.Ta = new Float64Array(n).fill(24); this.Ts = new Float64Array(n).fill(24);
+    this.T = H.elements.map(e => new Float64Array(H.chains[e.k].C.length).fill(24));
+    this.surfIn = H.elements.map(() => 24); this.surfOut = H.elements.map(() => 24);
+    this.flows = H.openings.map(o => ({ out: 0, in: 0, strips: new Float64Array(o.kind === 'crack' ? 1 : STRIPS) }));    // kg/s; out: a -> b, in: b -> a; strips from the bottom up, + = a -> b
+    this.t = 0;                                  // hours since 1 January 00:00
+    this.windFactor = H.openings.map(o => o.hw === undefined ? 0 : (270 / 10) ** 0.14 * (Math.max(o.hw, 0.1) / 370) ** 0.22);     // weather-station wind -> wind at the opening, suburban terrain (as EnergyPlus)
+    // the sun that comes in lands mostly on the floor
+    this.floorArea = new Float64Array(n);
+    H.elements.forEach(e => { if (e.floor) this.floorArea[e.z] += e.a; });
+    this.hum = new Float64Array(n);              // kg of vapour per kg of air in every room (only with the dew point of the weather, live.json schema 2)
+    this.capAir = H.rooms.map(r => r.area * r.h * 1.2 * CP_AIR * (r.attic ? 1 : AIR_CAP));
+  }
+
+  clone() { const c = new LiveHouse(this.H); c.p.set(this.p); c.Ta.set(this.Ta); c.hum.set(this.hum); c.Ts.set(this.Ts); c.T = this.T.map(x => x.slice()); c.surfIn = [...this.surfIn]; c.surfOut = [...this.surfOut]; c.t = this.t; return c; }
+
+  /** Weather at time t (hours of the year), straight lines in between. As in EnergyPlus the reading of an hour is that of its end; the sun is the mean of the hour, so it counts for its middle. */
+  weather(t) {
+    const w = this.H.wx, at = x => { x = (x % 8760 + 8760) % 8760; const i = Math.floor(x); return [i, (i + 1) % 8760, x - i]; };
+    const [i, k, f] = at(t - 1), [is, ks, fs] = at(t - 0.5), mix = a => a[i] + (a[k] - a[i]) * f, sun = a => a[is] + (a[ks] - a[is]) * fs;
+    const dw = ((w.wdir[k] - w.wdir[i] + 540) % 360) - 180;
+    return { wo: w.dew ? satRatio(mix(w.dew), this.H.patm) : null, To: mix(w.temp), Tsky: mix(w.tsky), v: mix(w.wspd), dir: (w.wdir[i] + dw * f + 360) % 360, dni: sun(w.dni), dhi: sun(w.dhi) };
+  }
+
+  /** Sun on every face (W/m2): beam and the rest. */
+  sunOnFaces(t, wx) {
+    const H = this.H, doy = Math.floor(t / 24) % 365 + 1, hour = t % 24, s = sunAt(doy, hour, H.lat, H.lon, H.tz);
+    const beam = s[2] > 0.017 ? wx.dni : 0, ghi = beam * Math.max(s[2], 0) + wx.dhi;
+    let di = 0; while (di < H.days.length - 1 && Math.abs(H.days[di + 1] - doy) < Math.abs(H.days[di] - doy)) di++;
+    const x = clamp(hour - 0.5, 0, 23), h0 = Math.floor(x), h1 = Math.min(h0 + 1, 23), f = x - h0;
+    return H.faces.map(F => {
+      const cos = F.n[0] * s[0] + F.n[1] * s[1] + F.n[2] * s[2];
+      const vis = ((F.vis.charCodeAt(di * 24 + h0) - 48) * (1 - f) + (F.vis.charCodeAt(di * 24 + h1) - 48) * f) / 9;
+      return { dir: cos > 0.01 ? beam * cos * vis : 0, cos, dif: wx.dhi * F.sky + 0.2 * ghi * (1 - F.n[2]) / 2 };
+    });
+  }
+
+  windPressure(k, wx, ro) {                      // Pa on an outside opening
+    const o = this.H.openings[k], n = o.cp.length, x = wx.dir / 360 * n, i = Math.floor(x) % n, f = x - Math.floor(x);
+    const cp = o.cp[i] + (o.cp[(i + 1) % n] - o.cp[i]) * f, v = wx.v * this.windFactor[k];
+    return 0.5 * ro * cp * v * v;
+  }
+
+  /** Room pressures and the flow through every opening for the present temperatures. */
+  solveAir(state, wx) {
+    const { H, n, p } = this, patm = H.patm, ro = rho(wx.To, patm), r = Array.from(this.Ta, T => rho(T, patm));
+    const shares = H.openings.map((o, k) => openShare(H, o, state[k], true)), pw = H.openings.map((o, k) => o.b < 0 ? this.windPressure(k, wx, ro) : 0);
+    const F = new Float64Array(n), J = new Float64Array(n * n);
+    const run = (q, store) => {                  // imbalance of every room (kg/s, + = air leaves) and its derivatives
+      F.fill(0); J.fill(0);
+      for (let k = 0; k < H.openings.length; k++) {
+        const o = H.openings[k], a = o.a, b = o.b, ra = r[a], rb = b < 0 ? ro : r[b], pb = b < 0 ? pw[k] : q[b], dr = (rb - ra) * G;      // pressures are relative to the outdoor column: P(z) = p + (ro - r) g z cancels to dr
+        const crack = o.kind === 'crack', S = crack ? 1 : STRIPS, h = (o.z[1] - o.z[0]) / S, fl = this.flows[k];
+        let sumF = 0, sumJ = 0, fin = 0, fout = 0;
+        for (let s = 0; s < S; s++) {
+          const z = o.z[0] + h * (s + 0.5), dp = q[a] - pb + dr * z, ad = Math.abs(dp), rh = dp > 0 ? ra : rb;
+          let m, d;
+          if (crack || shares[k] === 0) {        // leakage: coefficient x pressure^exponent, straight line below 0.01 Pa
+            const C = crack ? o.C : o.leak[0] * 2 * (o.w + (o.z[1] - o.z[0])) / S, x = crack ? o.x : o.leak[1], lim = 0.01;
+            if (ad > lim) { m = Math.sign(dp) * C * ad ** x; d = x * Math.abs(m) / ad; } else { d = C * lim ** (x - 1); m = d * dp; }
+          } else if (o.kind === 'window' && state[k].screen) {      // orifice and insect screen in series: dp = density / 2 (v2 / cd2 + (a / v + b) v2)
+            const [sa, sb] = H.screen_loss, Bq = 1 / (o.cd * o.cd) + sb, root = Math.sqrt(sa * sa + 8 * Bq * ad / rh), Ar = o.w * h * shares[k];
+            m = Math.sign(dp) * rh * Ar * (root - sa) / (2 * Bq); d = 2 * Ar / root;
+          } else {                               // orifice, straight line below 0.002 Pa
+            const C = o.cd * o.w * h * shares[k] * Math.sqrt(2 * rh), lim = 0.002;
+            if (ad > lim) { const q_ = Math.sqrt(ad); m = Math.sign(dp) * C * q_; d = 0.5 * C / q_; } else { d = C / Math.sqrt(lim); m = d * dp; }
+          }
+          sumF += m; sumJ += d; if (m > 0) fout += m; else fin -= m;
+          if (store) fl.strips[s] = m;
+        }
+        if (store) { fl.out = fout; fl.in = fin; }
+        F[a] += sumF; J[a * n + a] += sumJ;
+        if (b >= 0) { F[b] -= sumF; J[b * n + b] += sumJ; J[a * n + b] -= sumJ; J[b * n + a] -= sumJ; }
+      }
+      let e = 0; for (let i = 0; i < n; i++) { e += F[i] * F[i]; J[i * n + i] += 1e-9; }
+      return Math.sqrt(e);
+    };
+    let err = run(p, false), it = 0;
+    const next = new Float64Array(n);
+    for (; it < 60 && err > 1e-5; it++) {        // Newton. Square-root flows make the full step overshoot, so it is halved toward the point where the imbalance along the step changes sign
+      const f = F.slice(), dx = solveLinear(J.slice(), F.slice(), n);
+      let slope = 0; for (let i = 0; i < n; i++) slope += f[i] * dx[i];
+      let lo = 0, hi = 0, step = 1;
+      for (let half = 0; half < 12; half++) {
+        let g = 0; for (let i = 0; i < n; i++) next[i] = p[i] - step * dx[i];
+        err = run(next, false); for (let i = 0; i < n; i++) g += F[i] * dx[i];
+        if (err < 1e-5 || (Math.abs(g) < 0.3 * slope) || (step === 1 && g > 0)) break;
+        if (g > 0) lo = step; else hi = step;
+        step = (lo + hi) / 2;
+      }
+      p.set(next);
+    }
+    run(p, true);
+    this.err = err; this.iterations = it;
+    return this.flows;
+  }
+
+  /** One time step of dt seconds with the openings as in `state` and the people and machines of `gear`. */
+  step(dt, state, wx = this.weather(this.t + dt / 7200), gear = null) {
+    const { H, n } = this;
+    const flows = this.solveAir(state, wx), sun = this.sunOnFaces(this.t + dt / 7200, wx);
+    const solar = new Float64Array(n), N = 2 * n, A = new Float64Array(N * N), B = new Float64Array(N);          // unknowns: air of every room, then its radiant node
+    const vNear = 0.5 * wx.v, hWind = 3.26 * vNear ** 0.89;                    // outside films (W/m2K): the DOE-2 formula of EnergyPlus (natural + wind, times the roughness), wind near the ground of a suburb
+    const outFilm = (Tsurf, up, rough) => { const d = Tsurf - wx.To, hn = (up ? (d > 0 ? 1.52 : 0.76) : 1.31) * Math.cbrt(Math.abs(d) + 0.05); return hn + rough * (Math.sqrt(hn * hn + hWind * hWind) - hn); };
+    const longwave = (Tsurf, T) => { const a = Tsurf + 273.15, b = T + 273.15; return 0.9 * SIGMA * (a * a + b * b) * (a + b); };      // radiation film between a surface and the sky or the surroundings
+    const add = (i, g, T) => { A[i * N + i] += g; B[i] += g * T; };
+    const link = (i, k, g) => { A[i * N + i] += g; A[k * N + k] += g; A[i * N + k] -= g; A[k * N + i] -= g; };
+    for (let i = 0; i < n; i++) {
+      add(i, this.capAir[i] / dt, this.Ta[i]);
+      A[(n + i) * N + n + i] += 1e-6; B[n + i] += 1e-6 * this.Ts[i];
+    }
+    H.openings.forEach((o, k) => {               // air that comes in brings the temperature of where it comes from; heat through the glass
+      const f = flows[k];
+      if (o.b < 0) add(o.a, f.in * CP_AIR, wx.To);
+      else { A[o.a * N + o.a] += f.in * CP_AIR; A[o.a * N + o.b] -= f.in * CP_AIR; A[o.b * N + o.b] += f.out * CP_AIR; A[o.b * N + o.a] -= f.out * CP_AIR; }
+      if (o.kind !== 'window') return;
+      const s = state[k], F = sun[o.face], c = clamp(F.cos, 0, 1), iam = c > 0.02 ? 1 - Math.pow(1 - c, 2.5) : 0;             // glass passes less at grazing angles
+      solar[o.a] += o.area * o.g * (F.dir * iam + F.dif * H.iam_diffuse) * (s.shutter ? shutterOf(H, o).gain : 1);
+      // the glass itself, without the winter films its rated U includes (EnergyPlus simple glazing); outside it loses heat to the air and to the sky
+      const hi = H_CONV + H_RAD, rg = Math.max(1 / o.u - 1 / (0.359073 * Math.log(o.u) + 6.949915) - 1 / (0.025342 * o.u + 29.163853), 0.001) + (s.shutter ? shutterOf(H, o).r : 0), Tg = wx.To + 0.35 * (this.Ta[o.a] - wx.To);
+      const hc = outFilm(Tg, false, 1), vs = 0.7 * this.H.faces[o.face].sky, hs = vs * longwave(Tg, wx.Tsky), ha = (1 - vs) * longwave(Tg, wx.To), ho = hc + hs + ha, to = ((hc + ha) * wx.To + hs * wx.Tsky) / ho;
+      const u = 1 / (1 / hi + rg + 1 / ho), gc = o.area * u * H_CONV / hi, gr = o.area * u * H_RAD / hi;
+      add(o.a, gc, to); add(n + o.a, gr, to);
+    });
+    // walls, floors, ceilings, roofs: each line of nodes is eliminated, leaving how its two faces depend on what they touch
+    const E = H.elements, face = [], conv = i => H.rooms[i].attic ? H_CONV_ATTIC : H_CONV;
+    for (let k = 0; k < E.length; k++) {
+      const e = E[k], ch = H.chains[e.k], m = ch.C.length, T = this.T[k];
+      const floorSun = e.floor && this.floorArea[e.z] ? solar[e.z] : 0;                    // filled below: the windows were all visited above
+      // outside face (node 0 side): conductance gA to a temperature tA, + W/m2 absorbed there
+      let gA = 0, tA = 0, qA = 0, zoneSide = false;
+      if (e.o === 'out') {
+        const F = sun[e.face], To = this.surfOut[k], seeSky = (e.roof ? 1 : 0.7) * H.faces[e.face].sky, hc = outFilm(To, e.roof, 1.6), hs = seeSky * longwave(To, wx.Tsky), ha = (1 - seeSky) * longwave(To, wx.To);       // a wall sees sky, ground and neighbours; a flat roof the sky only
+        gA = hc + hs + ha; tA = ((hc + ha) * wx.To + hs * wx.Tsky) / gA; qA = ch.abs * (F.dir + F.dif);
+      } else if (e.o === 'ground') { gA = 1e4; tA = H.t_ground; } else if (e.o === 'zone') { gA = conv(e.zo) + H_RAD; zoneSide = true; }
+      const gB = conv(e.z) + H_RAD, area = e.a, qB = (e.floor ? 0.6 * floorSun / this.floorArea[e.z] : 0);
+      // unknowns: outer face, m nodes, inner face (Thomas), solved for three right-hand sides: known part, unit temperature outside (zone side), unit inside
+      const M = m + 2, lo = new Float64Array(M), di = new Float64Array(M), up = new Float64Array(M), b0 = new Float64Array(M), b1 = new Float64Array(M), b2 = new Float64Array(M);
+      const con = i => 1 / Math.max(ch.R[i], 1e-4);
+      di[0] = gA + con(0); up[0] = -con(0); b0[0] = qA + (zoneSide ? 0 : gA * tA); b1[0] = zoneSide ? gA : 0;
+      for (let i = 0; i < m; i++) { const c = ch.C[i] / dt; lo[i + 1] = -con(i); di[i + 1] = con(i) + con(i + 1) + c; up[i + 1] = -con(i + 1); b0[i + 1] = c * T[i]; }
+      lo[M - 1] = -con(m); di[M - 1] = con(m) + gB; b0[M - 1] = qB; b2[M - 1] = gB;
+      for (let i = 1; i < M; i++) { const f = lo[i] / di[i - 1]; di[i] -= f * up[i - 1]; b0[i] -= f * b0[i - 1]; b1[i] -= f * b1[i - 1]; b2[i] -= f * b2[i - 1]; }
+      for (let i = M - 1; i >= 0; i--) { const u = i < M - 1 ? up[i] : 0; for (const b of [b0, b1, b2]) b[i] = (b[i] - (u ? u * b[i + 1] : 0)) / di[i]; }
+      face[k] = [b0, b1, b2, zoneSide];
+      // a face temperature = known + b1 x (mix of the room outside) + b2 x (mix of the room inside); mix = (Hc Ta + Hr Ts) / (Hc + Hr)
+      const sides = [[e.z, M - 1]]; if (zoneSide) sides.push([e.zo, 0]);
+      const wc = conv(e.z) / gB, wr = H_RAD / gB, wco = zoneSide ? conv(e.zo) / gA : 0, wro = zoneSide ? H_RAD / gA : 0;
+      for (const [z, i] of sides) for (const [row, h] of [[z, conv(z) * area], [n + z, H_RAD * area]]) {
+        A[row * N + row] += h; B[row] += h * b0[i];
+        A[row * N + e.z] -= h * b2[i] * wc; A[row * N + n + e.z] -= h * b2[i] * wr;
+        if (zoneSide) { A[row * N + e.zo] -= h * b1[i] * wco; A[row * N + n + e.zo] -= h * b1[i] * wro; }
+      }
+    }
+    for (let i = 0; i < n; i++) { const inFloor = this.floorArea[i] ? 0.6 : 0; B[n + i] += solar[i] * (1 - inFloor) * 0.85; B[i] += solar[i] * (1 - inFloor) * 0.15; }     // the rest of the sun: walls and furniture
+    this.cooling = new Float64Array(n);
+    const acs = [];
+    if (gear) for (let i = 0; i < n; i++) {
+      const g = gear[i]; if (H.rooms[i].attic) continue;
+      const people = g.people * GEAR.person, rest = g.stove * GEAR.stove + g.device * GEAR.device + (g.fan ? GEAR.fan : 0);
+      B[i] += people * 0.4 + rest * 0.6; B[n + i] += people * 0.6 + rest * 0.4;
+      if (g.ac) acs.push(i);
+    }
+    const resp = acs.map(i => { const e = new Float64Array(N); e[i] = 1; return solveLinear(A.slice(), e, N); });      // how every temperature answers to 1 W in the room of each air conditioner
+    solveLinear(A, B, N);
+    for (let it = 0; it < 8; it++) acs.forEach((i, k) => {        // each unit takes the heat that brings its room to the set temperature, up to its power
+      const q = clamp(this.cooling[i] + (B[i] - gear[i].set) / resp[k][i], 0, acPower(H.rooms[i].area)), d = q - this.cooling[i];
+      this.cooling[i] = q; for (let r = 0; r < N; r++) B[r] -= d * resp[k][r];
+    });
+    for (let i = 0; i < n; i++) { this.Ta[i] = B[i]; this.Ts[i] = B[n + i]; }
+    const mixAt = z => (conv(z) * this.Ta[z] + H_RAD * this.Ts[z]) / (conv(z) + H_RAD);
+    for (let k = 0; k < E.length; k++) {
+      const e = E[k], [b0, b1, b2, zs] = face[k], M = b0.length, ti = mixAt(e.z), to = zs ? mixAt(e.zo) : 0, T = this.T[k];
+      const at = i => b0[i] + b1[i] * to + b2[i] * ti;
+      for (let i = 0; i < T.length; i++) T[i] = at(i + 1);
+      this.surfOut[k] = at(0); this.surfIn[k] = at(M - 1);
+    }
+    this.solar = solar;
+    if (wx.wo !== null) this.vapour(dt, flows, wx, gear);
+    this.t += dt / 3600;
+  }
+
+  /** Water vapour of every room: what the air brings and takes, people, cooking, and what the air conditioner dries (its coil is at about 12 C). */
+  vapour(dt, flows, wx, gear) {
+    const { H, n } = this, A = new Float64Array(n * n), B = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      if (!this.hum[i]) this.hum[i] = wx.wo;
+      const m = H.rooms[i].area * H.rooms[i].h * 1.2 * VAPOUR.buffer / dt; A[i * n + i] = m; B[i] = m * this.hum[i];
+      const g = gear?.[i]; if (!g || H.rooms[i].attic) continue;
+      B[i] += (g.people * VAPOUR.person + g.stove * VAPOUR.stove) / 3600;
+      if (this.cooling[i] > 0) { const coil = satRatio(12, H.patm), air = this.cooling[i] / (CP_AIR * Math.max(this.Ta[i] - 12, 4)); if (this.hum[i] > coil) { A[i * n + i] += air; B[i] += air * coil; } }
+    }
+    H.openings.forEach((o, k) => {
+      const f = flows[k]; A[o.a * n + o.a] += f.in; if (o.b < 0) { B[o.a] += f.in * wx.wo; return; }
+      A[o.a * n + o.b] -= f.in; A[o.b * n + o.b] += f.out; A[o.b * n + o.a] -= f.out;
+    });
+    solveLinear(A, B, n); for (let i = 0; i < n; i++) this.hum[i] = Math.min(B[i], satRatio(this.Ta[i], H.patm));
+  }
+  /** Relative humidity of room i in %, null when the data have no dew point. */
+  humidity(i) { return this.H.wx.dew ? 100 * Math.min(1, this.hum[i] / satRatio(this.Ta[i], this.H.patm)) : null; }
+
+  operative(i) { return (this.Ta[i] + this.Ts[i]) / 2; }
+
+  /** What people feel: the mean of air and surfaces, less what a fan takes off on a warm day. */
+  feels(i, gear = null) { const T = this.operative(i); return gear && gear[i].fan ? T - GEAR.fanFeel * clamp(T - 25, 0, 1) : T; }
+
+  /** Mean inside temperature of the floor, ceiling and walls of room i. */
+  faces(i) {
+    const s = { floor: [0, 0], ceiling: [0, 0], wall: [0, 0] };
+    this.H.elements.forEach((e, k) => { const mine = e.z === i; if (!mine && e.zo !== i) return; const q = s[e.floor ? 'floor' : e.zo !== undefined && this.H.rooms[mine ? e.zo : e.z].attic ? 'ceiling' : 'wall']; q[0] += e.a * (mine ? this.surfIn[k] : this.surfOut[k]); q[1] += e.a; });
+    return Object.fromEntries(Object.entries(s).map(([k, [t, a]]) => [k, a ? t / a : this.Ts[i]]));
+  }
+
+  /** Openings as the analysis uses them: windows open when it is warmer inside than outside (and inside above the set point, outside at least 18 C). */
+  usual(base, wx) {
+    const H = this.H, h = this.t % 24, nt = H.night || {}, [a, b] = nt.hours || [22, 7], isNight = a > b ? h >= a || h < b : h >= a && h < b;
+    return base.map((s, k) => {
+      const o = H.openings[k]; if (o.kind !== 'window') return s;
+      const T = this.Ta[o.a], warm = T > wx.To && T > H.setpoint && wx.To >= H.setpoint;
+      const shut = isNight && nt.close_without_screen && !s.screen && H.rooms[o.a].kind !== 'bathroom';
+      const F = this._sunNow ? this._sunNow[o.face] : null, strong = F && o.shutter && F.dir + F.dif > (H.shutter_rule.W) && h >= (H.shutter_rule.hours[0]) && h < (H.shutter_rule.hours[1]);
+      return { ...s, open: warm && !shut, shutter: !!(strong || (isNight && nt.shutters_down && o.shutter)) };
+    });
+  }
+
+  /** Brings the house to time t (hours of the year): the days before, with the openings used as in the analysis. */
+  spinUp(t, base, days = 8, dt = 1200) {
+    this.t = t - days * 24;
+    const steps = Math.round(days * 86400 / dt);
+    for (let i = 0; i < steps; i++) {
+      const wx = this.weather(this.t + dt / 7200); this._sunNow = this.sunOnFaces(this.t + dt / 7200, wx);
+      this.step(dt, this.usual(base, wx), wx);
+    }
+    this.t = ((t % 8760) + 8760) % 8760;
+  }
+}

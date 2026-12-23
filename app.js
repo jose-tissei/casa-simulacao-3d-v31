@@ -1,5 +1,9 @@
 import * as THREE from 'three';
 import { OrbitControls } from './vendor/OrbitControls.js';
+import { createCompare, paintFigure, frames } from './compare.js?v=1';
+
+const EMBED = new URLSearchParams(location.search).has('embed');      // shown inside another copy of this page, which moves the camera and the clock (compare.js)
+if (EMBED) document.body.classList.add('embed');
 
 const [geo, hourly, stat, engineModels] = await Promise.all([
   fetch('data/geometry.json').then(r => r.json()),
@@ -39,7 +43,7 @@ const m2t = (x, y, z = 0) => new THREE.Vector3(x, z, -y);       // model Z-up (x
 const srgb = (r, g, b) => { const c = new THREE.Color(); c.setRGB(r, g, b, THREE.SRGBColorSpace); return c; };
 
 // ground, street
-const ground = new THREE.Mesh(new THREE.PlaneGeometry(400, 400), new THREE.MeshStandardMaterial({ color: srgb(0.45, 0.60, 0.36), roughness: 1 }));
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(400, 400), new THREE.MeshStandardMaterial({ color: srgb(0.36, 0.46, 0.32), roughness: 1 }));
 ground.rotation.x = -Math.PI / 2; ground.position.set(CENTER.x, -0.12, CENTER.z); ground.receiveShadow = true; scene.add(ground);
 // the street runs along the side the front faces: true azimuth FRONT_AZ (project.json front_azimuth_deg; data exported before it was written: 0 = north)
 const FRONT_AZ = PROJ.has_street ? (PROJ.front_azimuth_deg ?? 0) : null;
@@ -57,7 +61,7 @@ if (FRONT_AZ !== null) {
 const hemi = new THREE.HemisphereLight(0xbcd6ff, 0x6f7d5c, 0.5); scene.add(hemi);
 const sun = new THREE.DirectionalLight(0xfff1d0, 3);
 sun.castShadow = true;
-sun.shadow.mapSize.set(4096, 4096);
+sun.shadow.mapSize.setScalar(EMBED ? 2048 : 4096);
 const sc = sun.shadow.camera; sc.left = -26 * SK; sc.right = 26 * SK; sc.top = 26 * SK; sc.bottom = -26 * SK; sc.near = 1; sc.far = 160 * SK;
 sun.shadow.bias = -0.0004; sun.shadow.normalBias = 0.03;
 sun.target.position.copy(CENTER);
@@ -71,10 +75,11 @@ scene.add(sunLine);
 const house = new THREE.Group(); scene.add(house);
 const meshes = [];                  // {mesh, el, base: Float32Array, kind}
 const hideable = [];                // roofs, gables, ceilings, beams, linings
+const AROUND = new Set(PROJ.surroundings || []), MUTED = [0x8f / 255, 0x99 / 255, 0x8c / 255];      // neighbours and lot walls: greyed so that the house stands out
 for (const el of geo.elements) {
   const v = el.v, f = el.f, n = f.length / 3;
   const pos = new Float32Array(n * 9), col = new Float32Array(n * 9);
-  const c0 = srgb(el.col[0], el.col[1], el.col[2]);
+  const c0 = srgb(...(AROUND.has(el.n) ? el.col.map((v, k) => 0.3 * v + 0.7 * MUTED[k]) : el.col));
   for (let i = 0; i < n; i++) for (let k = 0; k < 3; k++) {
     const vi = f[i * 3 + k] * 3, o = i * 9 + k * 3;
     pos[o] = v[vi]; pos[o + 1] = v[vi + 2]; pos[o + 2] = -v[vi + 1];
@@ -176,7 +181,7 @@ if (engineModels) {
 
 // ---------------------------------------------------------------- helpers -----------------------------------------
 const dateOf = d => { const dt = new Date(2023, 0, d); return `${dt.getDate()} ${monthsShort()[dt.getMonth()]}`; };
-const fmtHour = h => { const hh = Math.floor(h), mm = Math.round((h - hh) * 60); return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`; };
+const fmtHour = h => { const m = Math.round(h * 60) % 1440, hh = Math.floor(m / 60), mm = m % 60; return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`; };
 const COMPASS = { en: ['N', 'NNE', 'NE', 'ENE', 'E', 'ESE', 'SE', 'SSE', 'S', 'SSW', 'SW', 'WSW', 'W', 'WNW', 'NW', 'NNW'],
                   pt: ['N', 'NNE', 'NE', 'ENE', 'L', 'ESE', 'SE', 'SSE', 'S', 'SSO', 'SO', 'OSO', 'O', 'ONO', 'NO', 'NNO'] };
 const compassOf = deg => COMPASS[LANG][Math.round(((deg % 360) + 360) % 360 / 22.5) % 16];
@@ -236,7 +241,23 @@ function setSprite(sp, text, color) {
   const w = Math.max(...lines.map(l => ctx.measureText(l).width)) + 28, h = lines.length * 52 + 14;
   if (bg) { ctx.fillStyle = bg; ctx.beginPath(); ctx.roundRect((cv.width - w) / 2, (cv.height - h) / 2, w, h, 16); ctx.fill(); }
   ctx.fillStyle = color; lines.forEach((l, i) => ctx.fillText(l, cv.width / 2, cv.height / 2 + (i - (lines.length - 1) / 2) * 52));
-  sp.material.map.needsUpdate = true; sp.scale.set(4 * size, size, 1); sp.renderOrder = 20;
+  sp.material.map.needsUpdate = true; sp.scale.set(4 * size, size, 1); sp.renderOrder = 20; sp.userData.fs = fs; sp.userData.box = [w, h];
+}
+// Labels are drawn at a readable size on the screen whatever the distance, and one that would cover another more important one fades out
+const LP = new THREE.Vector3();
+function layoutLabels() {
+  camera.updateMatrixWorld(); const H = innerHeight, k = (camera.view?.enabled ? camera.view.fullHeight : H) / (2 * Math.tan(camera.fov * Math.PI / 360)), boxes = [], order = [];
+  if (live) for (const sp of live.labels()) order.push([sp, 12, 14]);
+  for (const zn of zoneOrder) order.push([zoneMeshes[zn].sprite, 12, 16]);
+  if (pathGroup.visible) for (const sp of compassSprites) order.push([sp, 12, 15]);
+  order.push([sunLabel, 12, 15]);
+  for (const [sp, lo, hi] of order) {
+    if (!sp.visible) continue;
+    const u = sp.userData; sp.getWorldPosition(LP); const z = -LP.applyMatrix4(camera.matrixWorldInverse).z; if (z < 0.2) continue;
+    const px = clamp(u.fs / 128 * u.size * k / z, lo, hi), world = px * 128 / u.fs * z / k; sp.scale.set(4 * world, world, 1);      // px: height of the letters on the screen
+    LP.applyMatrix4(camera.projectionMatrix); const f = px / u.fs, w = u.box[0] * f / 2, h = u.box[1] * f / 2, x = (LP.x + 1) / 2 * innerWidth, y = (1 - LP.y) / 2 * H;
+    const free = !boxes.some(b => Math.abs(b[0] - x) < b[2] + w && Math.abs(b[1] - y) < b[3] + h); sp.material.opacity = free ? 1 : 0; if (free) boxes.push([x, y, w, h]);
+  }
 }
 const compassSprites = [];
 // [text, true azimuth]: the four cardinal points; with a front (FRONT_AZ) the street / back / left / right sides are added to the cardinal point
@@ -252,9 +273,9 @@ const compassText = () => {
   return out;
 };
 for (const [tx, az] of compassText()) {
-  const d = azDir(az), sp = textSprite(tx, 2.2, '#ffe9a8'); sp.position.set(CENTER.x + d.x * 40 * SK, 0.5, CENTER.z + d.z * 40 * SK); pathGroup.add(sp); compassSprites.push(sp);
+  const d = azDir(az), sp = textSprite(tx, 2.2, '#ffe9a8', 'rgba(10,15,25,.55)'); sp.position.set(CENTER.x + d.x * 40 * SK, 0.5, CENTER.z + d.z * 40 * SK); pathGroup.add(sp); compassSprites.push(sp);
 }
-const sunLabel = textSprite('', 2.2, '#ffd23f'); scene.add(sunLabel);
+const sunLabel = textSprite('', 2.2, '#ffd23f', 'rgba(10,15,25,.55)'); scene.add(sunLabel);
 
 // ---------------------------------------------------------------- room overlays -----------------------------------
 const zoneNames = Object.keys(geo.zones);
@@ -269,8 +290,9 @@ for (const zn of zoneNames) {
   const xs = pts.map(p => p.x), ys = pts.map(p => p.y);
   const cx = (Math.min(...xs) + Math.max(...xs)) / 2, cy = (Math.min(...ys) + Math.max(...ys)) / 2;
   const sp = textSprite(rn(zn), 1.25, '#ffffff', 'rgba(10,15,25,.72)'); sp.position.set(cx, z0 + 0.9, -cy); labelGroup.add(sp);
-  zoneMeshes[zn] = { mesh: m, sprite: sp };
+  zoneMeshes[zn] = { mesh: m, sprite: sp, area: Math.abs(THREE.ShapeUtils.area(pts)) };
 }
+const zoneOrder = [...zoneNames].sort((a, b) => (hourly.rooms[stat.zone_to_room[b]] ? 1000 : 0) + zoneMeshes[b].area - (hourly.rooms[stat.zone_to_room[a]] ? 1000 : 0) - zoneMeshes[a].area);      // whose name stays when two overlap: rooms before porches, large before small
 
 // ---------------------------------------------------------------- state / ui --------------------------------------
 const S = { doy: 172, hour: 10.5, overlay: 'sun', season: 'annual_kWh_m2', playing: null, model: 'ifc' };
@@ -390,6 +412,7 @@ function setModel(m) {
   const r = document.querySelector(`input[name=mdl][value="${next}"]`);
   if (r) r.checked = true;
   document.querySelectorAll('[data-set-model]').forEach(b => b.classList.toggle('on', b.dataset.setModel === next));
+  if (next !== 'ifc') $('modelSection').open = true;
   updateModelKey();
   refresh();
 }
@@ -399,7 +422,7 @@ function updateSun() {
   const v = sunVec(Math.max(s.elev, 0.5), s.az);
   sun.position.copy(CENTER).add(v.clone().multiplyScalar(80 * SK));
   sun.intensity = up ? 3.0 * clamp(Math.sin(s.elev * Math.PI / 180) * 2 + 0.1, 0, 1) : 0;
-  hemi.intensity = 0.12 + 0.5 * clamp(s.elev / 25, 0, 1) + (s.elev > -6 ? 0.05 : 0);
+  hemi.intensity = 0.18 + 0.85 * clamp(s.elev / 25, 0, 1) + (s.elev > -6 ? 0.05 : 0);
   sun.color.set(s.elev < 12 ? 0xffc27a : 0xfff1d0);
   sun.castShadow = $('shadows').checked && up;
   scene.background = new THREE.Color().setRGB(...ramp([[8, 12, 30], [60, 80, 130], [150, 190, 235]], clamp((s.elev + 8) / 40, 0, 1)).map(x => x / 255), THREE.SRGBColorSpace);
@@ -411,8 +434,10 @@ function updateSun() {
 }
 
 function updateOverlay(h, band) {
+  if (EMBED && figShown && !live?.on) { paintFigure(paintCtx, figShown, $('labels').checked); return; }
+  if (cmp?.paint(h)) return;
   const mode = S.overlay, show = mode !== 'none' && mode !== 'wall', labels = $('labels').checked;
-  let legendTitle = '', scale = '', gradient = '';
+  let legendTitle = '';
   for (const zn of zoneNames) {
     const z = zoneMeshes[zn]; z.mesh.visible = show && S.model === 'ifc'; z.sprite.visible = labels && (show || mode === 'wall' || mode === 'none');
     const zl = rn(zn); let text = zl, c = null;
@@ -430,24 +455,25 @@ function updateOverlay(h, band) {
         text = `${zl}\n${CUR} ${nf(row.cost_BRL_year)}/${X('yr', 'ano')} · ${r.label}`; } else { c = [150, 150, 150]; text = `${zl}\n${X('(not air-conditioned)', '(sem ar-condicionado)')}`; }
     } else if (mode === 'comfort') {
       const row = comfortRow(room);
-      if (row) { const r = rateOf('comfort_pct', row['comfort80_%']); c = hexRgb(r.color); text = `${zl}\n${row['comfort80_%']}% ${X('of the year', 'do ano')}: ${r.label}`; } else { c = [150, 150, 150]; text = `${zl}\n${X('(outdoor)', '(ao ar livre)')}`; }
+      if (row) { const r = rateOf('comfort_pct', row['comfort80_%']); c = hexRgb(r.color); text = `${zl}\n${nf(row['comfort80_%'])}% ${X('of the year', 'do ano')}: ${r.label}`; } else { c = [150, 150, 150]; text = `${zl}\n${X('(outdoor)', '(ao ar livre)')}`; }
     }
     if (c) z.mesh.material.color.copy(toLinear(c));
-    if (labels) setSprite(z.sprite, text);
+    if (labels && !live?.on) setSprite(z.sprite, text);
   }
-  if (mode === 'sun') { legendTitle = X('Share of each room floor in DIRECT sun right now (from the ray-traced simulation)', 'Parcela do piso de cada ambiente em sol DIRETO agora (da simulação com traçado de raios)'); gradient = SUNRAMP; scale = '0%  →  100%'; }
-  else if (mode === 'lux') { legendTitle = X('Natural light on a table-height plane, room average right now (lux)', 'Luz natural em um plano na altura da mesa, média do ambiente agora (lux)'); gradient = VIRIDIS; scale = X('6 lux  →  20,000 lux (log scale).  Goal at home: about 150 lux general light, 300–500 lux for reading', '6 lux  →  20.000 lux (escala log).  Meta em casa: cerca de 150 lux de luz geral, 300–500 lux para leitura'); }
-  else if (mode === 'temp') { legendTitle = X('Indoor feel (operative) temperature now: green = inside the comfort band, orange/red = hot, blue = cold', 'Temperatura operativa interna agora: verde = dentro da faixa de conforto, laranja/vermelho = quente, azul = frio'); gradient = [[40, 80, 200], [120, 200, 255], [90, 190, 110], [255, 200, 80], [215, 48, 39]]; scale = X('colder  ←  comfortable  →  hotter', 'mais frio  ←  confortável  →  mais quente'); }
-  else if (mode === 'cool') { legendTitle = X(`Cost to cool each room in summer with an air conditioner (${CUR} per year at ${CUR} ${nf(stat.cooling_assumptions.tariff_BRL_per_kWh, 2)}/kWh; colour = level)`, `Custo para refrigerar cada ambiente no verão com ar-condicionado (${CUR} por ano a ${CUR} ${nf(stat.cooling_assumptions.tariff_BRL_per_kWh, 2)}/kWh; cor = nível)`);
-    const bs = SC.scales.cooling_kwh_m2.bands; gradient = bs.flatMap(b => [hexRgb(SC.levels[b.level].color), hexRgb(SC.levels[b.level].color)]);
-    scale = bs.map(b => `${b.label} ${b.lo === null ? '<' + b.hi : b.hi === null ? '≥' + b.lo : b.lo + '–' + b.hi} kWh/m²`).join('  ·  '); }
-  else if (mode === 'comfort') { legendTitle = X('Hours per year inside the comfortable range (colour = verdict)', 'Horas por ano dentro da faixa confortável (cor = veredito)');
-    const bs = SC.scales.comfort_pct.bands; gradient = bs.flatMap(b => [hexRgb(SC.levels[b.level].color), hexRgb(SC.levels[b.level].color)]);
-    scale = bs.map(b => `${b.label} ${b.lo === null ? '<' + b.hi : b.hi === null ? '≥' + b.lo : b.lo + '–' + b.hi}%`).join('  ·  '); }
-  else if (mode === 'wall') { const [lo, hi] = energyRange(); legendTitle = X('Sunshine energy that hits each wall / the roof, ', 'Energia solar que bate em cada parede / na cobertura, ') + ({ annual_kWh_m2: X('whole year', 'ano todo'), summer_kWh_m2: X(`summer (${st().sum})`, `verão (${st().sum})`), winter_kWh_m2: X(`winter (${st().win})`, `inverno (${st().win})`) })[S.season] + X(' (kWh per m²)', ' (kWh por m²)'); gradient = ENERGY; scale = `${Math.round(lo)}  →  ${Math.round(hi)} kWh/m²`; }
+  const bands = (key, unit) => { const bs = SC.scales[key].bands; setLegend(legendTitle, bs.map(b => hexRgb(SC.levels[b.level].color)), bs.map(b => `<b>${b.label}</b><br>${b.lo === null ? '&lt;' + nf(b.hi) : b.hi === null ? '≥' + nf(b.lo) : nf(b.lo) + '–' + nf(b.hi)}${unit}`), { hard: true }); };
+  if (mode === 'sun') setLegend(X('Share of each room floor in DIRECT sun right now', 'Parcela do piso de cada ambiente em sol DIRETO agora'), SUNRAMP, ['0%', '50%', '100%']);
+  else if (mode === 'lux') setLegend(X('Natural light at table height now, average of the room (lux)', 'Luz natural na altura da mesa agora, média do ambiente (lux)'), VIRIDIS, ['6', '50', '350', '2.500', '20.000'].map(t => LANG === 'pt' ? t : t.replace('.', ',')), { note: X('At home: about 150 lux for general light, 300–500 for reading', 'Em casa: cerca de 150 lux de luz geral, 300–500 para leitura') });
+  else if (mode === 'temp') setLegend(X('What each room feels like now, against the comfort band', 'Sensação em cada ambiente agora, em relação à faixa de conforto'), [[40, 80, 200], [120, 200, 255], [90, 190, 110], [255, 200, 80], [215, 48, 39]], [X('cold', 'frio'), `${nf(hourly.lo80[h])}°`, X('comfortable', 'confortável'), `${nf(hourly.hi80[h])}°`, X('hot', 'quente')]);
+  else if (mode === 'cool') { legendTitle = X(`Air conditioning in summer: ${CUR} per year on each room, colour = kWh/m²`, `Ar-condicionado no verão: ${CUR} por ano em cada ambiente, cor = kWh/m²`); bands('cooling_kwh_m2', ''); }
+  else if (mode === 'comfort') { legendTitle = X('Share of the year each room is comfortable', 'Parcela do ano em que cada ambiente fica confortável'); bands('comfort_pct', '%'); }
+  else if (mode === 'wall') { const [lo, hi] = energyRange(); setLegend(X('Sunshine energy that hits each wall / the roof, ', 'Energia solar que bate em cada parede / na cobertura, ') + ({ annual_kWh_m2: X('whole year', 'ano todo'), summer_kWh_m2: X(`summer (${st().sum})`, `verão (${st().sum})`), winter_kWh_m2: X(`winter (${st().win})`, `inverno (${st().win})`) })[S.season], ENERGY, [`${nf(lo)} kWh/m²`, `${nf(hi)} kWh/m²`]); }
   $('legend').style.display = mode === 'none' ? 'none' : 'block';
-  $('legendTitle').textContent = legendTitle; $('legendScale').textContent = scale;
-  if (gradient) $('bar').style.background = `linear-gradient(90deg, ${gradient.map(css).join(',')})`;
+}
+/** Title, colours (rgb lists) and labels spread under the colour bar; hard = one block of colour per label instead of a gradient. */
+function setLegend(title, colours, labels, { hard = false, note = '' } = {}) {
+  const n = colours.length; $('legend').style.display = 'block'; $('legendTitle').textContent = title;
+  $('bar').style.background = `linear-gradient(90deg, ${colours.map((c, i) => hard ? `${css(c)} ${100 * i / n}% ${100 * (i + 1) / n}%` : css(c)).join(',')})`;
+  $('legendScale').className = `small mut${hard ? ' hard' : ''}`; $('legendScale').innerHTML = labels.map(t => `<span>${t}</span>`).join(''); $('legendNote').textContent = note;
 }
 
 function updateInfo(s, h) {
@@ -475,15 +501,20 @@ function updateInfo(s, h) {
   $('note').textContent = s.elev <= 0 ? X('Night: no sun. Lux values are only the simulated daylight.', 'Noite: sem sol. Os valores de lux são só a luz natural simulada.') : '';
 }
 
+let cmp = null, figShown = null;              // comparison with another version (compare.js); in the frame: the figure to colour the floors with
+const paintCtx = { S, zoneNames, zoneMeshes, roomOf, toLinear, ramp, setSprite, X, nf, rn, CUR };
+let live = null;              // live air mode (live.js), loaded when its button is pressed for the first time
 function refresh() {
   const h = clamp((Math.floor(S.doy) - 1) * 24 + Math.floor(S.hour), 0, 8759);
   const s = updateSun(); updateOverlay(h); updateInfo(s, h); applyWallColours(); setGhost();
   $('doy').value = S.doy; $('hour').value = S.hour;
+  live?.afterRefresh();
 }
 
 // ---------------------------------------------------------------- ratings (scales come from tools/ratings.py, one set per language) -------
 const esc = s => String(s ?? '').replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
 const isNum = v => v !== null && v !== undefined && !Number.isNaN(v);
+const HOVER = matchMedia('(hover: hover)').matches;               // a finger cannot hover: texts about it only where there is a mouse
 const COLD = !!stat.project.cold_climate;
 const HEAT = (stat.cooling_assumptions.heating || {}).enabled;
 function rateOf(key, v) {
@@ -501,7 +532,7 @@ const overallChip = levels => { const o = overall(levels); return o.score === nu
 const hexRgb = hx => [1, 3, 5].map(i => parseInt(hx.slice(i, i + 2), 16));
 const kindOf = name => stat.room_kind[name] || stat.room_kind[roomOf(name)] || 'living';
 const LONG_STAY = ['living', 'bedroom', 'kitchen'];
-const TYPE_COLOR = { BR: '#2e9e5b', INT: '#3b82c4', RULE: '#9a7bd1' };
+const TYPE_COLOR = { BR: '#1f7a45', INT: '#2f6ca8', RULE: '#7655b5' };
 const bf = v => nf(v, Number.isInteger(v) ? 0 : 1);
 const bandRange = b => b.lo === null ? X(`below ${bf(b.hi)}`, `abaixo de ${bf(b.hi)}`) : b.hi === null ? X(`${bf(b.lo)} or more`, `${bf(b.lo)} ou mais`) : X(`${bf(b.lo)} to ${bf(b.hi)}`, `${bf(b.lo)} a ${bf(b.hi)}`);
 const OUTDOORS = 'OUTDOORS (for reference)';
@@ -602,12 +633,26 @@ function coolingTable() {
   return h;
 }
 
+// The answer most people come for, before the tables: how hot each bedroom gets and what helps most
+function roomCards() {
+  const beds = stat.comfort.filter(r => kindOf(r.room) === 'bedroom' && hourly.rooms[r.room]); if (!beds.length) return '';
+  const best = (stat.retrofits || []).filter(r => r.package !== 'Base' && r.d_comfort_pts > 0.05).sort((a, b) => b.d_comfort_pts - a.d_comfort_pts)[0];
+  let h = `<h3>${X('Your bedrooms, in short', 'Seus quartos, em resumo')}</h3><div class="cards">`;
+  for (const r of beds) {
+    const T = hourly.rooms[r.room]; let k = 0; T.forEach((v, i) => { if (v > T[k]) k = i; });
+    h += `<div class="card"><b>${rn(r.room)}</b><div class="big">${nf(T[k], 1)}°</div><div class="small mut">${X('hottest', 'máxima')}: ${dateOf(Math.floor(k / 24) + 1)}, ${k % 24}h</div>`
+      + `<div class="small">${COLD ? '' : `<b>${nf(r.too_hot_hours)} h</b> ${X('a year too hot', 'por ano quente demais')}<br>`}<b>${nf(r.too_cold_hours)} h</b> ${X('a year too cold', 'por ano frio demais')}</div></div>`;
+  }
+  h += '</div>';
+  if (best) h += `<div class="small">${X('What adds most comfort to the house', 'O que mais soma conforto na casa')}: <b>${LANG === 'pt' ? best.what_pt : best.what_en}</b> (+${nf(best.d_comfort_pts, 1)} ${X('points of comfortable hours', 'pontos de horas confortáveis')}). <button data-goto="up">${X('See the upgrades', 'Ver melhorias')}</button></div>`;
+  return h;
+}
 function buildYear() {
   const D = stat.daylight, ind = D.filter(r => kindOf(r.zone) !== 'outdoor');
   const th = (...c) => '<tr>' + c.map(x => `<th>${x}</th>`).join('') + '</tr>';
   const room = X('Room', 'Ambiente'), verdict = X('Verdict', 'Veredito');
-  let h = `<div class="small mut">${X('Coloured tags tell you how good each number is (hover for the meaning). The “What’s good?” tab explains every scale and its source.',
-    'As etiquetas coloridas dizem o quão bom é cada número (passe o mouse para ver o significado). A aba “O que é bom?” explica cada escala e sua fonte.')}</div>`;
+  let h = roomCards() + `<div class="small mut">${X(`Coloured tags tell you how good each number is${HOVER ? ' (hover for the meaning)' : ''}. The “What’s good?” tab explains every scale and its source.`,
+    `As etiquetas coloridas dizem o quão bom é cada número${HOVER ? ' (passe o mouse para ver o significado)' : ''}. A aba “O que é bom?” explica cada escala e sua fonte.`)}</div>`;
   h += `<h3>${X('Overall level of each room (1 = bad … 5 = excellent)', 'Nível geral de cada ambiente (1 = péssimo … 5 = excelente)')}</h3>${etag('fast','radiance','energyplus')}<table>${th(room, X('Overall', 'Geral'), X(`Cooling ${CUR}/yr`, `Resfriamento ${CUR}/ano`), ...(HEAT ? [X(`Heating ${CUR}/yr`, `Aquecimento ${CUR}/ano`)] : []))}`;
   const allLevels = [];
   for (const o of stat.openings) { const lv = roomLevels(o.room); if (!lv.length) continue; allLevels.push(...lv);
@@ -655,6 +700,7 @@ function buildYear() {
   h += `</table><h3>${X('Direct sun reaching the floor (hours per day, by month)', 'Sol direto que chega ao piso (horas por dia, por mês)')}</h3>${etag('fast')}<table><tr><th>${room}</th>` + monthsShort().map(m => `<th>${m[0]}</th>`).join('') + '</tr>';
   for (const zn of Object.keys(stat.sun_month)) h += `<tr><td>${rn(zn)}</td>` + stat.sun_month[zn].map(v => `<td>${nf(v, 1)}</td>`).join('') + '</tr>';
   $('tab-year').innerHTML = h + '</table>';
+  $('tab-year').querySelectorAll('[data-goto]').forEach(b => { b.onclick = () => { document.querySelector(`[data-tab=${b.dataset.goto}]`).click(); $('right').scrollTop = 0; }; });
 }
 
 // Summary of the studies the room table above does not cover; a line is left out when its study did not run
@@ -825,8 +871,8 @@ function suggestionsHtml() {
     };
     h += table(ms.walls, ms.walls_reason, X('Walls (with the current roof)', 'Paredes (com a cobertura atual)'));
     h += table(ms.roofs, ms.roofs_reason, X('Roofs (with the current wall)', 'Coberturas (com a parede atual)'));
-    h += `<div class="small mut">${X('Δ = change against the current construction (cooling and heating: negative = saving). U in W/m²K, CT in kJ/m²K, φ in hours, FSo in %. NBR 15575 = simplified-method limits for the zone of the site (walls: U and CT; roofs: U). Confidence is the weakest of the layer materials (verified, typical or assumption); hover a name to see the source.',
-      'Δ = variação em relação à construção atual (refrigeração e aquecimento: negativo = economia). U em W/m²K, CT em kJ/m²K, φ em horas, FSo em %. NBR 15575 = limites do método simplificado para a zona do local (paredes: U e CT; coberturas: U). A confiança é a do material mais fraco entre as camadas (verificado, típico ou suposição); passe o mouse sobre o nome para ver a fonte.')}</div>`;
+    h += `<div class="small mut">${X('Δ = change against the current construction (cooling and heating: negative = saving). U in W/m²K, CT in kJ/m²K, φ in hours, FSo in %. NBR 15575 = simplified-method limits for the zone of the site (walls: U and CT; roofs: U). Confidence is the weakest of the layer materials (verified, typical or assumption).' + (HOVER ? ' Hover a name to see the source.' : ''),
+      'Δ = variação em relação à construção atual (refrigeração e aquecimento: negativo = economia). U em W/m²K, CT em kJ/m²K, φ em horas, FSo em %. NBR 15575 = limites do método simplificado para a zona do local (paredes: U e CT; coberturas: U). A confiança é a do material mais fraco entre as camadas (verificado, típico ou suposição).' + (HOVER ? ' Passe o mouse sobre o nome para ver a fonte.' : ''))}</div>`;
     if ([...(ms.walls || []), ...(ms.roofs || [])].some(s => s.winter_warning))
       h += `<div class="box small"><b>${X('Winter warning', 'Aviso de inverno')}:</b> ${X('a lighter construction stores less heat, so the nights and the cold months get colder (DELOS 2026). The warning appears when the hours that are too cold rise by more than 10% against the current construction. If cold nights matter more to you than hot afternoons, prefer an option without the warning or add heating.',
         'uma construção mais leve armazena menos calor, então as noites e os meses frios ficam mais frios (DELOS 2026). O aviso aparece quando as horas frias aumentam mais de 10% em relação à construção atual. Se as noites frias importam mais para você que as tardes quentes, prefira uma opção sem o aviso ou preveja aquecimento.')}</div>`;
@@ -900,7 +946,7 @@ function suggestionsHtml() {
   for (const c of Object.values(cat.glazings || {})) h += `<tr><td title="${esc(c.source)}">${nm(c)}</td><td>U ${nf(c.u, 1)}, g ${nf(c.g, 2)}, VT ${nf(c.vt, 2)}</td><td>${confChip(c.confidence)}</td></tr>`;
   if (cat.sealing) h += `<tr><td title="${esc(cat.sealing.source)}">${nm(cat.sealing)}</td><td>−${nf(cat.sealing.ach_reduction * 100)}% ${X('air changes', 'trocas de ar')}</td><td>${confChip(cat.sealing.confidence)}</td></tr>`;
   for (const c of Object.values(cat.shading || {})) h += `<tr><td title="${esc(c.source)}">${nm(c)}</td><td>${c.closed_gain_factor ? X('closed gain', 'ganho fechado') + ' ×' + c.closed_gain_factor : '—'}</td><td>${confChip(c.confidence)}</td></tr>`;
-  h += `</table><div class="small mut">${X('Hover a name to see the source of the value.', 'Passe o mouse sobre o nome para ver a fonte do valor.')}</div>`;
+  h += `</table>${HOVER ? `<div class="small mut">${X('Hover a name to see the source of the value.', 'Passe o mouse sobre o nome para ver a fonte do valor.')}</div>` : ''}`;
   h += `<h3>${X('LEED daylight pre-assessment (IES LM-83)', 'Pré-avaliação de luz natural LEED (IES LM-83)')}</h3>${etag('fast')}<div class="small">${X('LEED v4.1 daylight credit, Option 1: area-weighted sDA300/50% of 40% / 55% / 75% = 1 / 2 / 3 points; ASE1000,250 above 10% needs a glare strategy. Indicative only, not a certification.',
     'Crédito de luz natural do LEED v4.1, Opção 1: sDA300/50% ponderado pela área de 40% / 55% / 75% = 1 / 2 / 3 pontos; ASE1000,250 acima de 10% exige estratégia contra ofuscamento. Apenas indicativo, não é certificação.')}</div>`;
   h += `<table>${th(X('Room', 'Ambiente'), 'sDA300/50%', 'ASE', X('Step', 'Degrau'))}`;
@@ -1191,7 +1237,7 @@ function buildMeth() {
   $('tab-meth').innerHTML = h;
   $('tab-meth').querySelectorAll('[data-set-model]').forEach(b => b.onclick = () => {
     setModel(b.dataset.setModel);
-    if (matchMedia('(max-width: 700px)').matches) $('right').querySelector('.closeSheet')?.click();
+    if (phone()) closeAll();
   });
 }
 function renderModelNotes() {
@@ -1214,14 +1260,14 @@ function renderModelNotes() {
 renderModelNotes(); buildYear(); buildGood(); buildMat(); buildUp(); buildBio(); buildMeth();
 document.querySelectorAll('[data-tab]').forEach(b => b.onclick = () => {
   document.querySelectorAll('[data-tab]').forEach(x => x.classList.toggle('on', x === b));
-  for (const t of ['now', 'year', 'good', 'mat', 'up', 'bio', 'meth']) $('tab-' + t).classList.toggle('hide', t !== b.dataset.tab);
+  for (const t of ['cmp', 'live', 'now', 'year', 'good', 'mat', 'up', 'bio', 'meth']) $('tab-' + t).classList.toggle('hide', t !== b.dataset.tab);
 });
 
 // ---------------------------------------------------------------- controls ---------------------------------------
 $('doy').oninput = e => { S.doy = +e.target.value; refresh(); };
 $('hour').oninput = e => { S.hour = +e.target.value; refresh(); };
 document.querySelectorAll('[data-p]').forEach(b => b.onclick = () => { const [d, h] = b.dataset.p.split(',').map(Number); S.doy = d; S.hour = h; refresh(); });
-document.querySelectorAll('input[name=ov]').forEach(r => r.onchange = () => { S.overlay = r.value; $('seasonRow').style.opacity = r.value === 'wall' ? 1 : 0.4; refresh(); });
+document.querySelectorAll('input[name=ov]').forEach(r => r.onchange = () => { liveMode(false); r.checked = true; S.overlay = r.value; $('seasonRow').classList.toggle('hide', r.value !== 'wall'); cmp?.relabel(); refresh(); });
 if (engineModels && Object.keys(engineGroups).length) {
   $('modelSection')?.classList.remove('hide');
   if (engineGroups.cfd) $('mdlCfdRow')?.classList.remove('hide');
@@ -1245,19 +1291,59 @@ function play(kind) {
   };
   S.playing.id = requestAnimationFrame(tick);
 }
-$('playDay').onclick = () => play('day'); $('playYear').onclick = () => play('year');
+$('playDay').onclick = () => { liveMode(false); play('day'); }; $('playYear').onclick = () => { liveMode(false); play('year'); };
+
+// ---- live air: open and close things in the 3D view (data/live.json written by tools/live_house.py)
+let liveLoading = null;
+async function liveMode(want) {
+  if (!want && !live?.on) return; if (want && live?.on) return;
+  if (want && !live) {
+    toast(X('Preparing the house (up to half a minute the first time) ...', 'Preparando a casa (até meio minuto na primeira vez) ...'), 60000);
+    try {
+      live = await (liveLoading ??= Promise.all([import('./live.js?v=1'), fetch('data/live.json').then(r => { if (!r.ok) throw new Error(r.status); return r.json(); })]).then(([m, H]) => m.createLive({
+        scene, camera, renderer, meshes, around: AROUND, zoneMeshes, zoneNames, roomOf, S, hemi, $, m2t, srgb, ramp, textSprite, setSprite, X, nf, rn, dateOf, fmtHour, compassOf, refresh, lang: () => LANG, legend: setLegend, leave: () => liveMode(false), sheetOpen, changed: () => cmp?.liveChanged(), embed: EMBED,
+        comfort: () => { const h = clamp((Math.floor(S.doy) - 1) * 24 + Math.floor(S.hour), 0, 8759); return [hourly.lo80[h], hourly.hi80[h]]; } }, H)));
+    } catch (e) {
+      liveLoading = null; console.warn('live mode', e);
+      toast(X('This analysis has no data for the live mode. Open it in the House3D app, or run it again.', 'Esta análise não tem os dados do modo ao vivo. Abra pelo aplicativo House3D ou rode de novo.'), 9000); return;
+    }
+    toast('');
+  }
+  if (want) {
+    beforeLive = { overlay: S.overlay === 'none' || S.overlay === 'fig' ? 'temp' : S.overlay, doy: S.doy, hour: S.hour };
+    stopPlay(); welcome(false); if (S.model !== 'ifc') setModel('ifc'); S.overlay = 'none'; document.querySelectorAll('input[name=ov]').forEach(r => { r.checked = false; }); $('seasonRow').classList.add('hide');
+    if (phone()) { closeAll(); layout(); fly(...viewAt('aerial', innerWidth > innerHeight ? 1 : 0.82)); }
+  } else {                                                 // back to what was on the screen before
+    Object.assign(S, beforeLive); const r = document.querySelector(`input[name=ov][value=${S.overlay}]`); if (r) r.checked = true; $('seasonRow').classList.toggle('hide', S.overlay !== 'wall');
+  }
+  live.enable(want); layout(); $('liveTab').classList.toggle('hide', !want);
+  for (const id of ['liveBtn', 'tgLive']) { $(id).classList.toggle('on', want); $(id).setAttribute('aria-pressed', want); }
+  if (want) $('liveTab').click(); else if ($('liveTab').classList.contains('on')) document.querySelector('[data-tab=now]').click();
+  refresh(); await cmp?.liveChanged(true); layout();
+}
+let beforeLive = null, toastTimer = 0;
+function toast(text, ms = 6000) { clearTimeout(toastTimer); $('toast').textContent = text; $('toast').classList.toggle('hide', !text); if (text) toastTimer = setTimeout(() => $('toast').classList.add('hide'), ms); }
+function welcome(show) { $('welcome').classList.toggle('hide', !show); if (!show) localStorage.setItem('seenWelcome', '1'); }
+$('welcomeX').onclick = () => welcome(false);
+$('liveBtn').onclick = $('tgLive').onclick = () => liveMode(!live?.on);
 
 // camera positions are relative to the centre of the building (offset x, y(up), z(north)) and scale with its size
-const VIEWS = { front: [[0, 4, 34.5], [0, 0.5, 4.5]], aerial: [[25.5, 24, 32.5], [-1, -1, 0.5]], top: [[0, 46, 0.3], [0, -1, 0]],
+const VIEWS = { front: [[0, 4, 34.5], [0, 0.5, 4.5]], aerial: [[9, 37, 13], [0, 0, 0]], top: [[0, 46, 0.3], [0, -1, 0]],
                 east: [[-38.5, 9, 0], [0, 0.5, 0]], west: [[37.5, 9, 0], [0, 0.5, 0]], back: [[0, 12, -35.5], [0, 0, 0]] };
 // with a front (FRONT_AZ) the views turn with it: "Street" looks at the front, "Left side" / "Right side" / "Back" as seen from the street
 const yaw = -(FRONT_AZ ?? 0) * Math.PI / 180, turn = ([x, y, z]) => [x * Math.cos(yaw) + z * Math.sin(yaw), y, -x * Math.sin(yaw) + z * Math.cos(yaw)];
-function goView(name) { const [o, tg] = VIEWS[name].map(turn), k = SK, asp = innerWidth / innerHeight, f = asp >= 1 ? 1 : Math.min(1.9, 0.62 / asp + 0.25);      // portrait screens: stand farther back so the whole house fits the width
-  camera.position.set(CENTER.x + o[0] * k * f, Math.max(o[1] * k * f, 3), CENTER.z + o[2] * k * f);
-  controls.target.set(CENTER.x + tg[0] * k, CENTER.y + tg[1] * k, CENTER.z + tg[2] * k); controls.update(); }
+function viewAt(name, near = 1) {                           // [camera, target] of a view; near < 1 = closer
+  const asp = innerWidth / innerHeight, [o, tg] = (asp < 0.8 && name === 'aerial' ? [[4, 37, 12], [0, 0, 0]] : VIEWS[name]).map(turn), k = SK, f = near * (asp >= 1 ? 1 : Math.min(1.9, 0.62 / asp + 0.25));      // portrait screens: stand farther back so the whole house fits the width
+  return [new THREE.Vector3(CENTER.x + o[0] * k * f, Math.max(o[1] * k * f, 3), CENTER.z + o[2] * k * f), new THREE.Vector3(CENTER.x + tg[0] * k, CENTER.y + tg[1] * k, CENTER.z + tg[2] * k)];
+}
+controls.minDistance = Math.min(5, 5 * SK); controls.maxDistance = 140 * SK; controls.maxPolarAngle = 1.5;      // never inside the ground nor lost in the sky
+const settle = () => { controls.enableDamping = false; controls.update(); controls.enableDamping = true; };      // drop what is left of the last drag
+function goView(name) {
+  if (fly.id) { cancelAnimationFrame(fly.id); fly.id = null; }
+  controls.maxPolarAngle = 1.5; settle(); const [p, t] = viewAt(name); camera.position.copy(p); controls.target.copy(t); settle(); }
 function fly(p1, t1) {      // smooth camera flight (~0.7 s, eased); a new flight replaces the previous one
   if (fly.id) cancelAnimationFrame(fly.id);
-  const p0 = camera.position.clone(), t0 = controls.target.clone(), t0s = performance.now();
+  settle(); const p0 = camera.position.clone(), t0 = controls.target.clone(), t0s = performance.now();
   const step = () => {
     const u = Math.min(1, (performance.now() - t0s) / 700), s = 1 - Math.pow(1 - u, 3);
     camera.position.lerpVectors(p0, p1, s); controls.target.lerpVectors(t0, t1, s); controls.update();
@@ -1267,6 +1353,7 @@ function fly(p1, t1) {      // smooth camera flight (~0.7 s, eased); a new fligh
 }
 function goBioView(bv) {    // room view: camera at the eye 1 m behind the window (model metre coords; three = m2t(x, z, -y))
   const e = bv.view.eye, d = bv.view.dir, nl = Math.hypot(d[0], d[1]) || 1, s = 6 / nl;   // look 6 m ahead of the eye
+  controls.maxPolarAngle = Math.PI;       // eye level: the target may be higher than the camera
   fly(new THREE.Vector3(e[0], e[2], -e[1]), new THREE.Vector3(e[0] + d[0] * s, e[2], -(e[1] + d[1] * s)));
 }
 document.querySelectorAll('[data-v]').forEach(b => b.onclick = () => goView(b.dataset.v));
@@ -1278,7 +1365,7 @@ for (const bv of stat.bio_views || []) {
   bioViewControls.append(button);
 }
 goView('aerial');
-$('seasonRow').style.opacity = 0.4;
+$('homeBtn').onclick = () => fly(...((controls.maxPolarAngle = 1.5), viewAt('aerial', live?.on && phone() && innerWidth < innerHeight ? 0.82 : 1)));
 // optional deep link, e.g. index.html#doy=355&hour=15&ov=temp&view=top&ghost=0&labels=0&season=winter_kWh_m2&tab=year
 {
   const q = new URLSearchParams(location.hash.slice(1));
@@ -1291,27 +1378,49 @@ $('seasonRow').style.opacity = 0.4;
   if (q.get('bio')) { const bv = (stat.bio_views || []).find(v => v.slug === q.get('bio')); if (bv && bv.view) { bioPick = bv.slug; applyBioPick(); goBioView(bv); } }
   if (q.get('ghost') === '0') $('ghost').checked = false;
   if (q.get('labels') === '0') $('labels').checked = false;
+  if (q.get('live')) liveMode(true);
   if (q.get('tab')) document.querySelector(`[data-tab=${q.get('tab')}]`)?.click();
-  $('seasonRow').style.opacity = S.overlay === 'wall' ? 1 : 0.4;
+  $('seasonRow').classList.toggle('hide', S.overlay !== 'wall');
 }
 
-function resize() { const w = innerWidth, h = innerHeight; renderer.setSize(w, h); camera.aspect = w / h; camera.updateProjectionMatrix(); }
-addEventListener('resize', resize); resize();
-refresh();
-// show / hide the two side panels (useful on small screens); on narrow windows start with the results panel hidden
+// show / hide the two side panels; on phones, tablets and low windows they are sheets, one open at a time (same query in index.html)
+function phone() { return matchMedia('(max-width: 1000px), (max-height: 500px)').matches; }
+const PANELS = [['tgLeft', 'left'], ['tgRight', 'right']], shut = id => $(id).classList.contains('hide');
+function sheetOpen() { return phone() && !(shut('left') && shut('right')); }
+function mark(btn, panel) { $(btn).textContent = $(btn).textContent.replace(/ ?[▾▸]/, '') + (phone() ? '' : shut(panel) ? ' ▸' : ' ▾'); $(btn).setAttribute('aria-expanded', !shut(panel)); $(btn).classList.toggle('on', phone() && !shut(panel)); }
+function setPanel(btn, panel, hide) { $(panel).classList.toggle('hide', hide); mark(btn, panel); if (!hide && phone()) live?.closeCard(); layout(); }
+function closeAll() { PANELS.forEach(([bt, p]) => setPanel(bt, p, true)); }
+/** The house stays in the middle of the part of the screen that no panel covers; so do the bars. */
+function layout() {
+  if (EMBED) return;
+  const w = innerWidth, h = innerHeight, sheets = phone(), size = id => shut(id) ? { width: 0, height: 0 } : $(id).getBoundingClientRect(); let l = 0, r = 0, b = 0; const both = cmp?.mode === 'split', css = document.documentElement.style;
+  css.setProperty('--live', `${sheets && live?.on ? size('liveBar').height + 8 : 0}px`); css.setProperty('--legend', `${!sheets && $('legend').style.display !== 'none' ? $('legend').offsetHeight + 8 : 0}px`);
+  if (!sheets) { l = shut('left') ? 0 : size('left').width + 10; r = shut('right') ? 0 : size('right').width + 10; if (w - l - r < 260) l = r = 0; }
+  else if (w > h) { r = Math.max(size('left').width, size('right').width); if (!r) l = Math.min(340, w * 0.46); }      // the legend and the live bar are on the left
+  else b = Math.max(size('left').height, size('right').height, (live?.on ? size('liveBar').height + 8 : 0) + size('strip').height) - 110;                                // 110: the top bar and the legend
+  // two versions at the same time: this one keeps the left (upright phone: upper) half of the free part, the frame with the other one covers the rest
+  if (!sheets) b = shut('strip') ? 0 : (size('strip').height + ($('legend').style.display !== 'none' ? $('legend').offsetHeight : 0)) * 0.7; else if (h > w) b += 110 - Math.min(110, $('legend').getBoundingClientRect().bottom);
+  const stack = both && h > w && sheets, top = sheets ? $('legend').getBoundingClientRect().bottom + 4 : 60, free = w - l - r, mx = l + free / 2, floor = h - (live?.on ? size('liveBar').height + 8 : 0) - size('strip').height - 8, my = (top + floor) / 2, cx = both && !stack ? l + free / 4 : l + free / 2, cy = stack ? (top + my) / 2 : (h - b) / 2;
+  if (both || l || r || b) { camera.aspect = w / h; camera.setViewOffset(w, h, w / 2 - cx, h / 2 - cy, w, h); } else { camera.clearViewOffset(); camera.aspect = w / h; } camera.updateProjectionMatrix();
+  const x0 = both && !stack ? mx : 0, y0 = stack ? my : 0, bx = both && !stack ? l + free * 3 / 4 : cx, by = stack ? (my + floor) / 2 : cy; twin = { w, h, x: w / 2 - bx + x0, y: h / 2 - by + y0, vw: w - x0, vh: h - y0 };
+  Object.assign($('twin').style, { left: `${x0}px`, top: `${y0}px`, width: `${w - x0}px`, height: `${h - y0}px`, borderLeftWidth: x0 ? '2px' : 0, borderTopWidth: y0 ? '2px' : 0 });
+  $('tagA').style.cssText = stack ? `left:10px;top:${top + 6}px` : `left:${l + free / 4}px;top:${sheets ? 64 : 52}px;transform:translateX(-50%)`; $('tagB').style.cssText = stack ? `left:10px;top:${my + 8}px` : `left:${l + free * 3 / 4}px;top:${sheets ? 64 : 52}px;transform:translateX(-50%)`;
+  css.setProperty('--mid', `${(l + w - r) / 2}px`); css.setProperty('--free', `${w - l - r}px`);
+}
+let twin = null;
+function resize() { renderer.setSize(innerWidth, innerHeight); PANELS.forEach(([b, p]) => mark(b, p)); layout(); }
+let wasPhone = phone();
+addEventListener('resize', () => { if (phone() !== wasPhone) { wasPhone = phone(); PANELS.forEach(([b, p]) => setPanel(b, p, wasPhone)); applyStatic(); } resize(); });
+new ResizeObserver(layout).observe($('left')); new ResizeObserver(layout).observe($('right')); new ResizeObserver(layout).observe($('liveBar')); new ResizeObserver(layout).observe($('legend')); new ResizeObserver(layout).observe($('strip'));
+for (const [btn, panel] of PANELS) $(btn).onclick = () => {
+  const hide = !shut(panel);
+  if (phone() && !hide) for (const [b2, p2] of PANELS) if (p2 !== panel) setPanel(b2, p2, true);
+  setPanel(btn, panel, hide);
+};
+document.querySelectorAll('.closeSheet').forEach(b => { b.onclick = closeAll; });
+if (phone()) closeAll(); else if (innerWidth < 1200) setPanel('tgRight', 'right', true);
+resize(); refresh();
 {
-  const phone = () => matchMedia('(max-width: 700px)').matches;            // on a phone the panels are bottom sheets, one open at a time
-  const mark = (btn, panel) => { $(btn).textContent = $(btn).textContent.replace(/[▾▸]/, $(panel).classList.contains('hide') ? '▸' : '▾'); };
-  const setPanel = (btn, panel, hide) => { $(panel).classList.toggle('hide', hide); mark(btn, panel); };
-  const PANELS = [['tgLeft', 'left'], ['tgRight', 'right']];
-  for (const [btn, panel] of PANELS) $(btn).onclick = () => {
-    const hide = !$(panel).classList.contains('hide');
-    if (phone() && !hide) for (const [b2, p2] of PANELS) if (p2 !== panel) setPanel(b2, p2, true);
-    setPanel(btn, panel, hide);
-  };
-  document.querySelectorAll('.closeSheet').forEach(b => b.onclick = () => PANELS.forEach(([bt, p]) => { if (b.closest('#' + p)) setPanel(bt, p, true); }));
-  const closeAll = () => PANELS.forEach(([bt, p]) => setPanel(bt, p, true));
-  if (phone()) closeAll(); else if (innerWidth < 800) setPanel('tgRight', 'right', true);
   // a short tap on the 3D view (not a drag or a pinch) closes the open sheet
   let down = null;
   renderer.domElement.addEventListener('pointerdown', e => { down = { x: e.clientX, y: e.clientY, t: performance.now() }; });
@@ -1330,7 +1439,10 @@ function applyStatic() {
   document.title = X('House - sun, shadows, light, wall energy and comfort through the year', 'Casa - sol, sombras, luz, energia nas paredes e conforto ao longo do ano');
   document.querySelectorAll('[data-pt]').forEach(el => { if (el.dataset.en === undefined) el.dataset.en = el.innerHTML; el.innerHTML = LANG === 'pt' ? el.dataset.pt : el.dataset.en; });
   for (const [btn, panel, en, pt] of [['tgLeft', 'left', 'Controls', 'Controles'], ['tgRight', 'right', 'Results', 'Resultados']])
-    $(btn).textContent = `${X(en, pt)} ${$(panel).classList.contains('hide') ? '▸' : '▾'}`;
+    { $(btn).textContent = X(en, pt); mark(btn, panel); }
+  document.querySelectorAll('.closeSheet').forEach(b => b.setAttribute('aria-label', X('Close', 'Fechar')));
+  for (const [id, en, pt] of [['doy', 'Day of the year', 'Dia do ano'], ['hour', 'Time of day', 'Hora do dia'], ['speed', 'Speed', 'Velocidade'], ['homeBtn', 'Back to the first view', 'Voltar à vista inicial'], ['welcomeX', 'Close', 'Fechar'], ['view', '3D view of the house', 'Vista 3D da casa']]) $(id).setAttribute('aria-label', X(en, pt));
+  $('homeBtn').title = X('Back to the first view', 'Voltar à vista inicial');
   document.querySelectorAll('[data-pt]').forEach(el => { if (CUR !== 'R$') el.innerHTML = el.innerHTML.replaceAll('R$', CUR); });
   const south = stat.site.south;
   const setB = (sel, en, pt) => { const b = document.querySelector(sel); if (b) b.innerHTML = X(en, pt); };
@@ -1349,16 +1461,37 @@ function applyStatic() {
   $('langPT').classList.toggle('on', LANG === 'pt'); $('langEN').classList.toggle('on', LANG === 'en');
   compassText().forEach(([tx], i) => setSprite(compassSprites[i], tx));
   zoneNames.forEach(zn => setSprite(zoneMeshes[zn].sprite, rn(zn)));
-  renderModelNotes();
-  const pdf = $('pdfLink'); pdf.textContent = matchMedia('(max-width: 700px)').matches ? 'PDF' : X('PDF report', 'Relatório em PDF'); pdf.href = LANG === 'pt' ? 'reports/Relatorio_Casa.pdf' : 'reports/House_Report.pdf';
+  renderModelNotes(); cmp?.relabel();
+  const pdf = $('pdfLink'); pdf.textContent = phone() ? 'PDF' : X('PDF report', 'Relatório em PDF'); pdf.href = LANG === 'pt' ? 'reports/Relatorio_Casa.pdf' : 'reports/House_Report.pdf';
 }
 function setLang(l) {
-  LANG = l; SC = stat.scales[l]; localStorage.setItem('lang', l);
+  LANG = l; SC = stat.scales[l]; if (!EMBED) localStorage.setItem('lang', l);
   for (const bv of stat.bio_views || []) { const button = bioViewControls.querySelector(`[data-bio-view="${bv.slug}"]`); if (button) button.textContent = rn(bv.room); }
-  applyStatic(); buildYear(); buildGood(); buildMat(); buildUp(); buildBio(); buildMeth(); updateModelKey(); refresh();
+  applyStatic(); buildYear(); buildGood(); buildMat(); buildUp(); buildBio(); buildMeth(); updateModelKey(); live?.relabel(); refresh();
 }
 $('langPT').onclick = () => setLang('pt'); $('langEN').onclick = () => setLang('en');
 fetch('reports/Relatorio_Casa.pdf', { method: 'HEAD' }).then(r => { if (!r.ok) $('pdfLink').style.display = 'none'; }).catch(() => { $('pdfLink').style.display = 'none'; });
 applyStatic(); refresh();
-window.__viewer = { setLang, setModel, refresh, sunLine, CENTER, SK, get LANG() { return LANG; }, get bioPick() { return bioPick; }, S, camera, controls, pathGroup, sun, hideable, zoneMeshes, house, engineGroups };      // handle for tools/test_viewer.py
-renderer.setAnimationLoop(() => { controls.update(); renderer.render(scene, camera); });
+if (!EMBED && !localStorage.getItem('seenWelcome') && !/live|cmp=/.test(location.hash)) welcome(true);
+window.__viewer = { stat, hourly, mirror, marks: list => { frameMarks?.removeFromParent(); frameMarks = frames(list); scene.add(frameMarks); }, get cmp() { return cmp; }, liveMode, get live() { return live; }, setLang, setModel, refresh, sunLine, CENTER, SK, get LANG() { return LANG; }, get bioPick() { return bioPick; }, S, camera, controls, pathGroup, sun, hideable, zoneMeshes, house, engineGroups };      // handle for tools/test_viewer.py
+let lastFrame = performance.now(), frameMarks = null, mirrored = '';
+/** In the frame of a comparison: takes the camera, the clock, the language and what to show from the page around it, and draws one frame. */
+function mirror(m, dt, now) {
+  camera.position.copy(m.camera.position); camera.quaternion.copy(m.camera.quaternion); camera.fov = m.camera.fov; controls.target.copy(m.target);
+  const v = m.view; if (v) { camera.aspect = v.w / v.h; camera.setViewOffset(v.w, v.h, v.x, v.y, v.vw, v.vh); } camera.updateProjectionMatrix();
+  const L = live?.on, key = JSON.stringify([L ? 0 : [m.doy, m.hour, m.overlay, m.season, m.fig], m.boxes]);
+  if (m.lang !== LANG) setLang(m.lang);
+  if (key !== mirrored) {
+    mirrored = key; for (const [id, on] of m.boxes) $(id).checked = on; pathGroup.visible = $('sunpath').checked;
+    if (!L) { figShown = m.fig; S.doy = m.doy; S.hour = m.hour; S.season = m.season; S.overlay = m.overlay === 'fig' ? 'none' : m.overlay; } refresh();
+  }
+  live?.frame(dt, now); if (m.draw) { layoutLabels(); renderer.render(scene, camera); }
+}
+if (!EMBED) {
+  renderer.setAnimationLoop(now => { const dt = Math.min(0.1, (now - lastFrame) / 1000); lastFrame = now; live?.frame(dt, now); if (!fly.id) controls.update(); if (cmp && !cmp.follow(dt, now)) return; layoutLabels(); renderer.render(scene, camera); });
+  createCompare({ S, $, stat, hourly, scene, camera, controls, zoneNames, zoneMeshes, roomOf, m2t, setSprite, ramp, toLinear, X, nf, rn, esc, CUR, lang: () => LANG, live: () => live, legend: setLegend, refresh, layout, phone, toast, twinView: () => twin,
+    openTab: t => { $('cmpTab').classList.remove('hide'); document.querySelector(`[data-tab=${t}]`).click(); if (phone()) closeAll(); setPanel('tgRight', 'right', false); $('right').scrollTop = 0; }, started: () => { if (phone()) closeAll(); } }).then(c => {
+    cmp = c; if (!c) return; $('cmpTab').classList.toggle('hide', !c.others.length); layout(); refresh();
+    const want = new URLSearchParams(location.hash.slice(1)).get('cmp'), v = want && c.others.find(q => q.id === want || q.version === want); if (v) c.start(v.id);      // deep link index.html#cmp=v33
+  }).catch(e => console.warn('compare', e));
+}
