@@ -199,7 +199,7 @@ export async function createCompare(ctx) {
   function outline() {                                     // yellow frames around the openings that are not the same
     marks.clear(); if (!changes) return; const at = changes.list.map(c => c.b || c.a); marks.add(frames(at)); twin?.marks(at);
   }
-  const zoom = k => { const t = ctx.controls.target; ctx.camera.position.sub(t).multiplyScalar(k).add(t); }, FAR = innerHeight > innerWidth ? 1.85 : 1.25;      // with half of the screen each, the house a little farther
+  const zoom = ctx.zoom, FAR = innerHeight > innerWidth ? 1.85 : 1.25;      // with half of the screen each, the house a little farther
   function stop(quiet) {
     ticket++; if (mode === 'split') zoom(1 / FAR); mode = 'a'; B = twin = figB = info = changes = null; loading = false; marks.clear(); frame.classList.add('hide'); frame.src = 'about:blank'; figA = metrics ? figuresOf(metrics, page(stat)) : {};
     if (!quiet) { ctx.toast(''); build(); buildTab(); ctx.refresh(); }
@@ -224,5 +224,5 @@ export async function createCompare(ctx) {
     return mode !== 'b';
   }
   build(); buildTab();
-  return { paint, follow, start, stop, setMode, choose, liveChanged, others, relabel() { build(); buildTab(); }, get mode() { return mode; }, get B() { return B; }, get twin() { return twin; }, get changes() { return changes; }, get figures() { return [figA, figB]; } };
+  return { paint, follow, start, stop, setMode, choose, liveChanged, others, relabel() { build(); buildTab(); }, get mode() { return mode; }, get far() { return mode === 'split' ? FAR : 1; }, get B() { return B; }, get twin() { return twin; }, get changes() { return changes; }, get figures() { return [figA, figB]; } };
 }

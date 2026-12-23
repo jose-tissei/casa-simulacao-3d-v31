@@ -1312,7 +1312,7 @@ async function liveMode(want) {
   if (want) {
     beforeLive = { overlay: S.overlay === 'none' || S.overlay === 'fig' ? 'temp' : S.overlay, doy: S.doy, hour: S.hour };
     stopPlay(); welcome(false); if (S.model !== 'ifc') setModel('ifc'); S.overlay = 'none'; document.querySelectorAll('input[name=ov]').forEach(r => { r.checked = false; }); $('seasonRow').classList.add('hide');
-    if (phone()) { closeAll(); layout(); fly(...viewAt('aerial', innerWidth > innerHeight ? 1 : 0.82)); }
+    if (phone()) { closeAll(); layout(); fly(...viewAt('aerial', (innerWidth > innerHeight ? 1 : 0.82) * (cmp?.far || 1))); }
   } else {                                                 // back to what was on the screen before
     Object.assign(S, beforeLive); const r = document.querySelector(`input[name=ov][value=${S.overlay}]`); if (r) r.checked = true; $('seasonRow').classList.toggle('hide', S.overlay !== 'wall');
   }
@@ -1343,7 +1343,7 @@ function goView(name) {
   controls.maxPolarAngle = 1.5; settle(); const [p, t] = viewAt(name); camera.position.copy(p); controls.target.copy(t); settle(); }
 function fly(p1, t1) {      // smooth camera flight (~0.7 s, eased); a new flight replaces the previous one
   if (fly.id) cancelAnimationFrame(fly.id);
-  settle(); const p0 = camera.position.clone(), t0 = controls.target.clone(), t0s = performance.now();
+  settle(); fly.to = [p1, t1]; const p0 = camera.position.clone(), t0 = controls.target.clone(), t0s = performance.now();
   const step = () => {
     const u = Math.min(1, (performance.now() - t0s) / 700), s = 1 - Math.pow(1 - u, 3);
     camera.position.lerpVectors(p0, p1, s); controls.target.lerpVectors(t0, t1, s); controls.update();
@@ -1351,6 +1351,7 @@ function fly(p1, t1) {      // smooth camera flight (~0.7 s, eased); a new fligh
   };
   step();
 }
+const zoomBy = k => { const [p, t] = fly.id ? fly.to : [camera.position, controls.target]; p.sub(t).multiplyScalar(k).add(t); };      // farther or closer; during a flight, where it lands
 function goBioView(bv) {    // room view: camera at the eye 1 m behind the window (model metre coords; three = m2t(x, z, -y))
   const e = bv.view.eye, d = bv.view.dir, nl = Math.hypot(d[0], d[1]) || 1, s = 6 / nl;   // look 6 m ahead of the eye
   controls.maxPolarAngle = Math.PI;       // eye level: the target may be higher than the camera
@@ -1365,7 +1366,7 @@ for (const bv of stat.bio_views || []) {
   bioViewControls.append(button);
 }
 goView('aerial');
-$('homeBtn').onclick = () => fly(...((controls.maxPolarAngle = 1.5), viewAt('aerial', live?.on && phone() && innerWidth < innerHeight ? 0.82 : 1)));
+$('homeBtn').onclick = () => fly(...((controls.maxPolarAngle = 1.5), viewAt('aerial', (live?.on && phone() && innerWidth < innerHeight ? 0.82 : 1) * (cmp?.far || 1))));
 // optional deep link, e.g. index.html#doy=355&hour=15&ov=temp&view=top&ghost=0&labels=0&season=winter_kWh_m2&tab=year
 {
   const q = new URLSearchParams(location.hash.slice(1));
@@ -1489,7 +1490,7 @@ function mirror(m, dt, now) {
 }
 if (!EMBED) {
   renderer.setAnimationLoop(now => { const dt = Math.min(0.1, (now - lastFrame) / 1000); lastFrame = now; live?.frame(dt, now); if (!fly.id) controls.update(); if (cmp && !cmp.follow(dt, now)) return; layoutLabels(); renderer.render(scene, camera); });
-  createCompare({ S, $, stat, hourly, scene, camera, controls, zoneNames, zoneMeshes, roomOf, m2t, setSprite, ramp, toLinear, X, nf, rn, esc, CUR, lang: () => LANG, live: () => live, legend: setLegend, refresh, layout, phone, toast, twinView: () => twin,
+  createCompare({ S, $, stat, hourly, scene, camera, controls, zoneNames, zoneMeshes, roomOf, m2t, setSprite, ramp, toLinear, X, nf, rn, esc, CUR, lang: () => LANG, live: () => live, legend: setLegend, refresh, layout, phone, zoom: zoomBy, toast, twinView: () => twin,
     openTab: t => { $('cmpTab').classList.remove('hide'); document.querySelector(`[data-tab=${t}]`).click(); if (phone()) closeAll(); setPanel('tgRight', 'right', false); $('right').scrollTop = 0; }, started: () => { if (phone()) closeAll(); } }).then(c => {
     cmp = c; if (!c) return; $('cmpTab').classList.toggle('hide', !c.others.length); layout(); refresh();
     const want = new URLSearchParams(location.hash.slice(1)).get('cmp'), v = want && c.others.find(q => q.id === want || q.version === want); if (v) c.start(v.id);      // deep link index.html#cmp=v33
