@@ -93,6 +93,7 @@
   @media (max-width: 1000px), (max-height: 500px) { #modelNotes { margin-right:48px; } }
   .mnote .mbody { margin-top:5px; white-space:pre-line; line-height:1.4; color:var(--txt); overflow-wrap:anywhere; }
   .mnote .mbody a { color:#7dd3fc; }
+  .passlist { margin:4px 0; padding-left:18px; font-size:12.5px; } .passlist li { margin:3px 0; } .passrow { display:flex; gap:8px; align-items:center; margin:6px 0; flex-wrap:wrap; }
   .lrow { display:flex; gap:6px; align-items:center; justify-content:space-between; padding:4px 0; border-bottom:1px solid #223045; } .lname { min-width:0; overflow-wrap:anywhere; } .lbtn { display:flex; gap:4px; flex:none; }
   .lbtn button, #livePop button { padding:3px 7px; font-size:12px; } .lbtn.wrap { flex-wrap:wrap; margin-top:4px; }
   #livePop { z-index:7; } @media (min-width: 1001px) and (min-height: 501px) { #livePop { max-width:330px; } } .phead { display:flex; justify-content:space-between; gap:10px; align-items:center; } .phead button { min-width:30px; } #livePop .res { margin-top:8px; line-height:1.6; }
@@ -218,6 +219,6 @@
 <div id="toast" class="panel hide" role="alert"></div>
 <div id="welcome" class="panel hide"><span data-pt="Esta é a casa em 3D: arraste para girar. Em <b>Resultados</b> estão os números de cada ambiente; em <b>Ar ao vivo</b> você abre portas e janelas e vê o ar e a temperatura mudarem.">This is the house in 3D: drag to turn it. <b>Results</b> has the numbers of each room; in <b>Live air</b> you open doors and windows and watch the air and the temperature change.</span><button id="welcomeX">✕</button></div>
 <div id="legend" class="panel"><div id="legendTitle" class="small"></div><div id="bar"></div><div id="legendScale" class="small mut"></div><div id="legendNote" class="small mut"></div></div>
-<script type="module" src="./app.js?v=11"></script>
+<script type="module" src="./app.js?v=12"></script>
 </body>
 </html>

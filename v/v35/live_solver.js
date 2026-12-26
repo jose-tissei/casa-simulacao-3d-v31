@@ -82,6 +82,7 @@ export class LiveHouse {
     this.surfIn = H.elements.map(() => 24); this.surfOut = H.elements.map(() => 24);
     this.flows = H.openings.map(o => ({ out: 0, in: 0, strips: new Float64Array(o.kind === 'crack' ? 1 : STRIPS) }));    // kg/s; out: a -> b, in: b -> a; strips from the bottom up, + = a -> b
     this.t = 0;                                  // hours since 1 January 00:00
+    this.hold = null; this.dT = 0;               // {v, dir}: a wind that stays, instead of the one of the weather file; dT: degrees added to its outdoor temperature (the weather of today)
     this.windFactor = H.openings.map(o => o.hw === undefined ? 0 : (270 / 10) ** 0.14 * (Math.max(o.hw, 0.1) / 370) ** 0.22);     // weather-station wind -> wind at the opening, suburban terrain (as EnergyPlus)
     // the sun that comes in lands mostly on the floor
     this.floorArea = new Float64Array(n);
@@ -91,14 +92,14 @@ export class LiveHouse {
     this.capAir = H.rooms.map(r => r.area * r.h * 1.2 * CP_AIR * (r.attic ? 1 : AIR_CAP));
   }
 
-  clone() { const c = new LiveHouse(this.H); c.p.set(this.p); c.Ta.set(this.Ta); c.hum.set(this.hum); c.Ts.set(this.Ts); this.buffers.forEach((b, i) => { c.buffers[i].rh = b.rh && [...b.rh]; }); c.T = this.T.map(x => x.slice()); c.surfIn = [...this.surfIn]; c.surfOut = [...this.surfOut]; c.t = this.t; return c; }
+  clone() { const c = new LiveHouse(this.H); c.p.set(this.p); c.Ta.set(this.Ta); c.hum.set(this.hum); c.Ts.set(this.Ts); this.buffers.forEach((b, i) => { c.buffers[i].rh = b.rh && [...b.rh]; }); c.T = this.T.map(x => x.slice()); c.surfIn = [...this.surfIn]; c.surfOut = [...this.surfOut]; c.t = this.t; c.hold = this.hold; c.dT = this.dT; return c; }
 
   /** Weather at time t (hours of the year), straight lines in between. As in EnergyPlus the reading of an hour is that of its end; the sun is the mean of the hour, so it counts for its middle. */
   weather(t) {
     const w = this.H.wx, at = x => { x = (x % 8760 + 8760) % 8760; const i = Math.floor(x); return [i, (i + 1) % 8760, x - i]; };
     const [i, k, f] = at(t - 1), [is, ks, fs] = at(t - 0.5), mix = a => a[i] + (a[k] - a[i]) * f, sun = a => a[is] + (a[ks] - a[is]) * fs;
     const dw = ((w.wdir[k] - w.wdir[i] + 540) % 360) - 180;
-    return { wo: w.dew ? satRatio(mix(w.dew), this.H.patm) : null, To: mix(w.temp), Tsky: mix(w.tsky), v: mix(w.wspd), dir: (w.wdir[i] + dw * f + 360) % 360, dni: sun(w.dni), dhi: sun(w.dhi) };
+    return { wo: w.dew ? satRatio(mix(w.dew), this.H.patm) : null, To: mix(w.temp) + this.dT, Tsky: mix(w.tsky) + this.dT, v: this.hold ? this.hold.v : mix(w.wspd), dir: this.hold ? this.hold.dir : (w.wdir[i] + dw * f + 360) % 360, dni: sun(w.dni), dhi: sun(w.dhi) };
   }
 
   /** Sun on every face (W/m2): beam and the rest. */
@@ -317,4 +318,56 @@ export class LiveHouse {
     }
     this.t = ((t % 8760) + 8760) % 8760;
   }
+}
+
+// ---------------------------------------------------------------- which openings to open and shut so that air passes through chosen rooms
+/** Outdoor air that really renews the air of each room (m3/h, the "purging flow rate"): a pollutant let out at a steady rate in the room settles at a level, and this is the flow of clean air that
+ *  explains it. Air that comes through another room counts for what it still has of outdoor air. */
+export function freshAir(house, targets) {
+  const { H, n, flows } = house, M = new Float64Array(n * n);
+  H.openings.forEach((o, k) => { const f = flows[k]; M[o.a * n + o.a] += f.out; if (o.b >= 0) { M[o.b * n + o.a] -= f.out; M[o.b * n + o.b] += f.in; M[o.a * n + o.b] -= f.in; } });
+  for (let i = 0; i < n; i++) M[i * n + i] += 1e-7;
+  return targets.map(i => { const c = new Float64Array(n); c[i] = 1; return 3600 / 1.18 / solveLinear(M.slice(), c, n)[i]; });
+}
+
+/** The openings that make the most outdoor air pass through the target rooms, with the wind and the temperatures of this moment.
+ *  opts.outer: doors to the outside may be opened; opts.screened: only windows with an insect screen on may be opened.
+ *  The score is the sum of the logarithms of the air changes per hour, so no chosen room is forgotten for another. Air never comes into the house by the door of a bathroom (12 m3/h at most, what leaks round a shut one).
+ *  -> {state, before, after (m3/h per target), action: per opening 'open' | 'shut' | 'any' (hardly matters: left as it is) | null (not a window or a door)} */
+export function bestAir(house, state, wx, targets, opts = {}) {
+  const { H } = house, h = house.clone(), vol = targets.map(i => H.rooms[i].area * H.rooms[i].h), bath = i => i >= 0 && H.rooms[i].kind === 'bathroom';
+  const moves = [];
+  H.openings.forEach((o, k) => { if ((o.kind === 'window' && (!opts.screened || state[k].screen)) || (o.kind === 'door' && (o.b >= 0 || opts.outer))) moves.push(k); });
+  const base = state.map((s, k) => { const o = H.openings[k]; return (o.kind === 'window' || o.kind === 'door') && !moves.includes(k) ? { ...s, open: false } : { ...s, shutter: false }; });
+  let runs = 0;
+  const score = st => {
+    runs++; h.solveAir(st, wx); if (!(h.err < 1e-3)) h.p.fill(0), h.solveAir(st, wx);
+    const q = freshAir(h, targets); let s = 0; q.forEach((v, i) => { s += Math.log(Math.max(v / vol[i], 1e-3)); });
+    H.openings.forEach((o, k) => { if (o.kind !== 'door' || o.b < 0 || bath(o.a) === bath(o.b)) return; const f = h.flows[k], back = bath(o.a) ? f.out : f.in; if (back > 0.004) s -= 100 + back; });
+    return s;
+  };
+  const climb = st => {
+    let best = score(st);
+    for (let better = true; better;) {
+      better = false;
+      for (const k of moves) { st[k].open = !st[k].open; const s = score(st); if (s > best + 1e-4) { best = s; better = true; } else st[k].open = !st[k].open; }
+      if (better) continue;
+      pairs: for (let i = 0; i < moves.length; i++) for (let j = i + 1; j < moves.length; j++) {      // a way in and a way out only pay together
+        const a = st[moves[i]], b = st[moves[j]]; a.open = !a.open; b.open = !b.open; const s = score(st);
+        if (s > best + 1e-4) { best = s; better = true; break pairs; } a.open = !a.open; b.open = !b.open;
+      }
+    }
+    return { st, best };
+  };
+  const from = f => base.map((s, k) => moves.includes(k) ? { ...s, open: f(k) } : { ...s });
+  let seed = 7, top = null; const some = () => from(() => (seed = (seed * 16807) % 2147483647) % 2 === 0);      // the search climbs from several starting points, always the same ones, so it does not stop at the first hilltop
+  for (const st of [from(() => true), from(k => state[k].open), from(() => false), some(), some(), some(), some(), ...(opts.starts || [])]) { const r = climb(copyState(st)); if (!top || r.best > top.best) top = r; }
+  // the fewest things to do: whatever changes the result by less than 2 % per room stays as it is
+  const st = top.st, slack = 0.02 * targets.length; let now = top.best;
+  for (const k of moves) if (st[k].open !== state[k].open) { st[k].open = !st[k].open; const s = score(st); if (s >= top.best - 2.5 * slack && s >= now - slack) now = s; else st[k].open = !st[k].open; }
+  const action = H.openings.map(o => o.kind === 'window' || o.kind === 'door' ? 'shut' : null);
+  for (const k of moves) { const was = st[k].open; st[k].open = !was; const s = score(st); st[k].open = was; action[k] = Math.abs(s - now) < slack && st[k].open === state[k].open ? 'any' : was ? 'open' : 'shut'; }
+  st.forEach((s, k) => { if (!s.open) s.shutter = state[k].shutter; });
+  const air = s => { h.solveAir(s, wx); return freshAir(h, targets); };
+  return { state: st, before: air(state), after: air(st), action, runs, score: top.best };
 }

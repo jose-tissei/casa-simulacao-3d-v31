@@ -3,7 +3,7 @@
 // live_solver.js calculates the air through every opening and the temperature of every room; live_air3d.js (in its own thread) what the air does inside each room.
 // Here are the moving leaves, the particles that follow that air, the clicks and the "Live" tab.
 import * as THREE from 'three';
-import { LiveHouse, GEAR, initialState, copyState, noGear, openShare, shutterOf } from './live_solver.js?v=2';
+import { LiveHouse, GEAR, initialState, copyState, noGear, openShare, shutterOf, bestAir } from './live_solver.js?v=3';
 import { RoomGrid, OutsideAir, solidsOf, windGrid, windOver } from './live_air3d.js?v=2';
 
 const CALM = matchMedia('(prefers-reduced-motion: reduce)').matches, COARSE = matchMedia('(pointer: coarse)').matches;
@@ -61,6 +61,7 @@ export function createLive(ctx, H) {
       it.shutter = new THREE.Mesh(new THREE.BoxGeometry(w + 0.06, h, 0.03).translate(0, -h / 2, 0), new THREE.MeshStandardMaterial({ map: slats, roughness: 0.7 })); it.shutter.position.set(0, h, 0.12); it.shutter.castShadow = true; g.add(it.shutter);
     }
     it.proxy = new THREE.Mesh(new THREE.BoxGeometry(w, h, 0.5), new THREE.MeshBasicMaterial({ color: 0xffd23f, transparent: true, opacity: 0.22, depthTest: false })); it.proxy.position.set(0, h / 2, 0); it.proxy.visible = false; it.proxy.userData.it = it; g.add(it.proxy);
+    it.mark = new THREE.Mesh(it.proxy.geometry, new THREE.MeshBasicMaterial({ transparent: true, opacity: 0.38, depthTest: false })); it.mark.position.copy(it.proxy.position); it.mark.visible = false; it.mark.renderOrder = 14; g.add(it.mark);      // green: open it, red: shut it
     return it;
   });
   const ease = (a, b, dt) => { if (CALM) return b; const d = b - a, s = dt * 2.2; return Math.abs(d) <= s ? b : a + Math.sign(d) * s; };
@@ -206,7 +207,7 @@ export function createLive(ctx, H) {
   // ------------------------------------------------------------ time
   const clockT = () => (Math.floor(S.doy) - 1) * 24 + S.hour;
   function restart() {                                     // date or time changed by hand: the days before are run again
-    const t = clockT(); main = new LiveHouse(H); main.spinUp(t, initialState(H)); ref = main.clone(); hist = []; acc = 0; dirty = true;
+    const t = clockT(); main = new LiveHouse(H); if (pass.now) main.dT = pass.now.T - main.weather(t).To; main.spinUp(t, initialState(H)); main.hold = heldWind(); ref = main.clone(); hist = []; acc = 0; dirty = true;
     wx = main.weather(main.t); main.solveAir(state, wx); ref.solveAir(refState, wx); band = comfort();
   }
   function advance(dt) {
@@ -221,6 +222,70 @@ export function createLive(ctx, H) {
     S.doy = best + 1; S.hour = 22; ctx.refresh();
   }
   function note() { const last = hist[hist.length - 1]; if (last && Math.abs(main.t - last.t) < 1 / 12) return; hist.push({ t: main.t, To: wx.To, a: Array.from({ length: nr }, (_, i) => feels(i)), b: Array.from({ length: nr }, (_, i) => was(i)) }); if (hist.length > 289) hist.shift(); }
+
+  // ------------------------------------------------------------ air through the rooms you choose: which openings to open and which to shut
+  const GOALS = rooms.map((r, i) => i).filter(i => ['bedroom', 'living', 'kitchen', 'service'].includes(rooms[i].kind)), BEDS = GOALS.filter(i => rooms[i].kind === 'bedroom'), KPA = H.patm;
+  const pass = { goals: new Set(BEDS.length ? BEDS : GOALS.slice(0, 1)), wind: 'clock', v: 3, dir: 0, now: null, outer: false, screened: false, plan: null, note: '' };
+  const heldWind = () => pass.wind === 'own' ? { v: pass.v, dir: pass.dir } : pass.now ? { v: pass.now.v, dir: pass.now.dir } : null;
+  const marks = () => items.forEach(it => { const a = pass.plan?.action[it.k]; it.mark.visible = a === 'open' || a === 'shut'; if (it.mark.visible) it.mark.material.color.set(a === 'open' ? 0x2ecc71 : 0xe5484d); });
+  function forget() { pass.plan = null; pass.note = ''; marks(); }
+  function todayOff() { if (!pass.now) return false; pass.now = null; H.patm = KPA; return true; }
+  function windChanged() {                                 // another wind for the same house
+    main.hold = ref.hold = heldWind(); wx = main.weather(main.t); main.solveAir(state, wx); ref.solveAir(refState, wx);
+  }
+  async function setWind(kind) {
+    pass.wind = kind; forget();
+    if (kind !== 'now') { if (todayOff()) restart(); else windChanged(); return changed(); }
+    pass.note = X('Asking for the weather of now…', 'Buscando o tempo de agora…'); build();
+    try {                                                  // only the position rounded to 0.1 degree (about 11 km) leaves the computer, and only when this is chosen
+      const r = await fetch(`https://api.open-meteo.com/v1/forecast?latitude=${H.lat.toFixed(1)}&longitude=${H.lon.toFixed(1)}&current=temperature_2m,wind_speed_10m,wind_direction_10m,surface_pressure&wind_speed_unit=ms&timezone=auto`, { signal: AbortSignal.timeout(10000) });
+      if (!r.ok) throw new Error(r.status);
+      const c = (await r.json()).current, q = [c.temperature_2m, c.wind_speed_10m, c.wind_direction_10m, c.surface_pressure]; if (!q.every(Number.isFinite)) throw new Error('incomplete');
+      if (pass.wind !== 'now' || !on) return;
+      const [d, h] = c.time.split('T'), [, mo, da] = d.split('-').map(Number), [hh, mm] = h.split(':').map(Number);
+      pass.now = { T: q[0], v: q[1], dir: q[2] % 360, p: q[3], time: h }; H.patm = q[3] * 100; pass.note = '';
+      S.doy = Math.min(365, Math.round((Date.UTC(2023, mo - 1, da) - Date.UTC(2023, 0, 1)) / 864e5) + 1); S.hour = hh + mm / 60; speed = Math.min(speed, 1);
+      restart(); own = true; ctx.refresh(); own = false; changed();
+    } catch (e) {
+      console.warn('weather of now', e); if (pass.wind !== 'now') return; pass.wind = 'clock'; todayOff(); windChanged(); changed();
+      pass.note = X('The weather of now did not answer. Using the wind of the simulated hour.', 'O tempo de agora não respondeu. Usando o vento da hora simulada.'); build();
+    }
+  }
+  function findPass() {
+    const goals = [...pass.goals]; if (!goals.length) return;
+    const from = pass.plan ? pass.plan.from : copyState(state), r = bestAir(main, from, wx, goals, pass); speed = Math.min(speed, 1);      // the clock slows down: the advice is for this wind
+    pass.plan = { from, goals, action: r.action, before: r.before, after: r.after, v: wx.v, dir: wx.dir }; state = r.state; marks();
+    changed(X('Openings set for the most air through the chosen rooms', 'Aberturas ajustadas para passar o máximo de ar nos ambientes escolhidos'));
+  }
+  const windMoved = () => { const p = pass.plan; return p && (Math.abs((wx.dir - p.dir + 540) % 360 - 180) > 25 || Math.abs(wx.v - p.v) > Math.max(0.7, 0.4 * p.v)); };
+  function passHtml() {
+    const chip = (key, act, txt) => btn(`data-goal="${key}"`, act, txt, `${X('Air through', 'Passar ar em')}: ${txt}`), all = BEDS.length > 1 ? chip('beds', BEDS.every(i => pass.goals.has(i)), X('All bedrooms', 'Todos os quartos')) : '';
+    const opt = (v, t) => `<option value="${v}" ${pass.wind === v ? 'selected' : ''}>${t}</option>`, windows = CTRL.some(({ o, k }) => o.kind === 'window' && state[k].screen), outer = CTRL.some(({ o }) => o.kind === 'door' && o.b < 0);
+    return `<div class="card" id="livePass"><b>${X('Get air through these rooms', 'Passar ar nestes ambientes')}</b><div class="lbtn wrap">${all}${GOALS.map(i => chip(i, pass.goals.has(i), rn(rooms[i].room))).join('')}</div>
+      <label class="small passrow"><span>${X('Wind', 'Vento')}</span><select id="passWind">${opt('clock', X('of the simulated hour', 'da hora simulada'))}${opt('now', X('of now (internet)', 'de agora (internet)'))}${opt('own', X('I set it', 'eu informo'))}</select></label>
+      ${pass.wind === 'own' ? `<div class="small passrow"><label>${X('comes from', 'vem de')} <select id="passDir">${SIDES.map((s, i) => `<option value="${i * 45}" ${pass.dir === i * 45 ? 'selected' : ''}>${X(...s)}</option>`).join('')}</select></label><label><input id="passV" type="number" min="0" max="20" step="0.5" value="${pass.v}" style="width:64px"> m/s</label></div>` : ''}
+      ${outer ? `<label class="small"><input type="checkbox" id="passOuter" ${pass.outer ? 'checked' : ''}> <span>${X('Doors to the outside may be opened', 'Pode abrir portas para fora')}</span></label>` : ''}
+      ${windows || pass.screened ? `<label class="small"><input type="checkbox" id="passScreen" ${pass.screened ? 'checked' : ''}> <span>${X('Only windows with an insect screen', 'Só janelas com mosquiteiro')}</span></label>` : ''}
+      <button data-act="pass" class="on" style="width:100%;margin-top:6px" ${pass.goals.size ? '' : 'disabled'}>${pass.plan ? X('Work it out again', 'Calcular de novo') : X('Show what to open and shut', 'Mostrar o que abrir e fechar')}</button>
+      <div class="small" role="status">${pass.note}</div><div id="passPlan">${planHtml()}</div></div>`;
+  }
+  function planHtml() {
+    const p = pass.plan; if (!p) return '';
+    const pa = k => { const v = main.windPressure(k, wx, H.patm / (287.05 * (wx.To + 273.15))); return `${v < 0 ? '−' : '+'}${nf(Math.abs(v), 1)} Pa`; };
+    const line = ({ o, k }) => { const a = p.action[k], was = p.from[k], turn = was.open !== (a === 'open') || (a === 'open' && was.shutter);
+      return `<li><b>${fullName(o)}</b>${a === 'open' && was.shutter ? ` ${X('with the shutter up', 'com a persiana levantada')}` : ''} <span class="chip ${turn ? 'hot' : 'ok'}">${turn ? X('change', 'mudar') : X('already so', 'já está')}</span>${a === 'open' ? `<br><span class="mut">${flowText(k)}${o.b < 0 ? ` · ${X('wind', 'vento')} ${pa(k)}` : ''}</span>` : ''}</li>`; };
+    const group = (a, title, colr) => { const l = CTRL.filter(c => p.action[c.k] === a); return l.length ? `<div style="margin-top:8px"><b style="color:${colr}">${title}</b></div><ul class="passlist">${l.map(line).join('')}</ul>` : ''; }, any = CTRL.filter(c => p.action[c.k] === 'any');
+    const vol = i => rooms[i].area * rooms[i].h, q = v => nf(Math.round(v / 10) * 10), inside = p.goals.reduce((s, i) => s + main.Ta[i], 0) / p.goals.length;
+    const warn = [wx.To > inside + 0.5 ? X(`It is hotter outside (${nf(wx.To, 1)} °C) than in these rooms (${nf(inside, 1)} °C): this air warms them.`, `Lá fora está mais quente (${nf(wx.To, 1)} °C) do que nesses ambientes (${nf(inside, 1)} °C): esse ar vai esquentar a casa.`) : '',
+      p.goals.some((i, n) => p.after[n] < 0.95 * p.before[n]) ? X('One of the chosen rooms gives up some air so the others get more. To favour it, choose only that room.', 'Um dos ambientes escolhidos cede um pouco de ar para os outros ganharem. Para dar prioridade a ele, escolha só esse ambiente.') : '',
+      wx.v < 0.5 ? X('There is almost no wind: what moves the air is the warm air rising.', 'Quase não há vento: o que move o ar é o ar quente subindo.') : '', windMoved() ? X('The wind has changed since: work it out again.', 'O vento mudou desde então: calcule de novo.') : ''].filter(Boolean);
+    return `<div class="small" style="margin-top:8px">${X('Wind from', 'Vento de')} <b>${ctx.compassOf(p.dir)} ${nf(p.v, 1)} m/s</b>${pass.now ? ` (${X('forecast for now', 'previsão para agora')}, ${pass.now.time}, ${nf(pass.now.T, 1)} °C, ${X('air pressure', 'pressão do ar')} ${nf(pass.now.p)} hPa, Open-Meteo)` : ''} · ${H.cp_source === 'cfd' ? X('pressures of the wind simulation of this house', 'pressões da simulação de vento desta casa') : X('generic wind pressures: this analysis had no wind simulation', 'pressões de vento genéricas: esta análise não teve simulação de vento')}</div>
+      ${warn.map(w => `<div class="small" style="color:#f5b942">⚠ ${w}</div>`).join('')}
+      ${group('open', X('OPEN', 'ABRIR'), '#2ecc71')}${group('shut', X('SHUT', 'FECHAR'), '#ff7b7f')}
+      ${any.length ? `<details class="small"><summary>${X('Hardly matters', 'Tanto faz')} (${any.length})</summary>${any.map(c => fullName(c.o)).join('<br>')}</details>` : ''}
+      <table id="passTable"><tr><th>${X('Fresh air', 'Ar novo')}</th><th>${X('Before', 'Antes')}</th><th>${X('This way', 'Assim')}</th></tr>${p.goals.map((i, n) => `<tr><td>${rn(rooms[i].room)}</td><td>${q(p.before[n])} m³/h</td><td><b>${q(p.after[n])} m³/h</b> <span class="mut">${nf(p.after[n] / vol(i), 0)}×/h</span></td></tr>`).join('')}</table>
+      <button data-act="unpass" style="width:100%;margin-top:6px">${X('Put it back as it was', 'Voltar como estava')}</button>`;
+  }
 
   // ------------------------------------------------------------ the tab
   const tab = $('tab-live'), pop = $('livePop'), bar = $('liveBar'), say = $('liveSay');
@@ -248,7 +313,7 @@ export function createLive(ctx, H) {
     return f.out > f.in ? `${here} → ${to}: ${q(f.out)}` : `${to} → ${here}: ${q(f.in)}`;
   };
   const keep = fn => {                                     // the buttons are written again after every change: the keyboard focus goes back to the same one
-    const a = document.activeElement, box = a?.closest('#tab-live, #livePop, #liveBar'), d = a?.dataset, q = !box ? '' : a.id ? `#${a.id}` : ['op', 'key', 'gear', 'i', 'all', 'act', 'room'].filter(n => d[n] !== undefined).map(n => `[data-${n}="${d[n]}"]`).join('');
+    const a = document.activeElement, box = a?.closest('#tab-live, #livePop, #liveBar'), d = a?.dataset, q = !box ? '' : a.id ? `#${a.id}` : ['op', 'key', 'gear', 'i', 'all', 'act', 'room', 'goal'].filter(n => d[n] !== undefined).map(n => `[data-${n}="${d[n]}"]`).join('');
     fn(); if (q) document.querySelector(`#${box.id} ${q}`)?.focus({ preventScroll: true });
   };
   const build = () => keep(() => { buildBar(); buildTab(); });
@@ -256,12 +321,13 @@ export function createLive(ctx, H) {
     const names = innerWidth < 1000 ? { 0: X('paused', 'pausado'), 1: 'real', 60: '1 min/s', 600: '10 min/s', 3600: '1 h/s' } : { 0: X('paused', 'pausado'), 1: X('real time', 'tempo real'), 60: X('1 min per second', '1 min por segundo'), 600: X('10 min per second', '10 min por segundo'), 3600: X('1 h per second', '1 h por segundo') };
     bar.innerHTML = `<div class="lstat"><b id="liveClock"></b> <span class="mut" id="liveOut"></span></div>
       <div class="lbar"><select id="liveSpeed" aria-label="${X('Speed of the clock', 'Velocidade do relógio')}">${SPEEDS.map(v => `<option value="${v}" ${v === speed ? 'selected' : ''}>${v ? '▶' : '❚❚'} ${names[v]}</option>`).join('')}</select>
-      <button data-all="open">${X('Open all', 'Abrir tudo')}</button><button data-all="shut">${X('Shut all', 'Fechar tudo')}</button><button data-act="leave">✕ ${X('Leave', 'Sair')}</button></div>`;
+      <button data-all="open">${X('Open all', 'Abrir tudo')}</button><button data-all="shut">${X('Shut all', 'Fechar tudo')}</button><button data-act="leave">✕ ${X('Leave', 'Sair')}</button></div>
+      <button data-act="goPass">${X('Get air through a room', 'Passar ar nos ambientes')}</button>`;
   }
   function buildTab() {
     const row = c => `<div class="lrow" title="${(c.o.el || '').replace(/"/g, '')}"><span class="lname">${where(c.o)}${place(c.o) ? `<span class="mut"> · ${place(c.o)}</span>` : ''}</span><span class="lbtn">${controls(c)}</span></div>`;
     const anyNo = CTRL.some(({ o }) => o.kind === 'window' && noShutter(o)), times = nf(RATE, RATE % 1 ? 1 : 0);
-    tab.innerHTML = `<table id="liveTable"></table>
+    tab.innerHTML = `${passHtml()}<table id="liveTable"></table>
       <div class="lroom"><b>${rn(rooms[picked].room)}</b> <span class="mut">${X('what is on in this room', 'o que tem neste ambiente')}</span> <span id="liveHum"></span><div class="lbtn wrap">${gearButtons(picked)}</div></div>
       <canvas id="liveChart" width="800" height="250" style="width:100%;margin:6px 0" role="img" aria-label="${X('Temperature of the chosen room over time', 'Temperatura do ambiente escolhido ao longo do tempo')}"></canvas>
       <div class="small mut" id="liveChartText"></div>
@@ -272,8 +338,8 @@ export function createLive(ctx, H) {
       ${anyNo ? `<div class="small mut">* ${X('This window has no shutter in the project; it is simulated as', 'Esta janela não tem persiana no projeto; é simulada como')}: ${H.shutters[H.default_shutter].label[ctx.lang()]}.</div>` : ''}
       <label class="small"><input type="checkbox" id="liveNum" ${numbers ? 'checked' : ''}> <span>${X('Air flow numbers on every opening', 'Números do ar em todas as aberturas')}</span></label>
       <details class="mnote" style="margin-top:8px"><summary>${X('How far to trust this', 'Até onde confiar')}</summary><div class="mbody">${X(
-      `Calculated live: the air through every opening (wind of the hour${H.cp_source === 'cfd' ? ', with the pressures of the wind simulation of this house' : ', with generic pressures: this analysis had no wind simulation'}, plus warm air rising) and the temperature of every room (sun, walls, roof, floor).\nIt is a quick version of the EnergyPlus model. Checked on three houses, its room temperatures were typically 0.3 to 0.6 °C off EnergyPlus.\nThe dots follow a 3D simulation of the air inside each room, on a coarse grid of about 25 cm, drawn ${times} times as fast as the real air. It shows the main paths, not small swirls. Checked against two measured rooms: in one (IEA Annex 20, laser) the speeds were 6 to 10 % of the inlet speed off; in an office with two people, computers and lamps (MIT), the temperatures were 0.8 °C off. It was not checked against a room with a stove or an air conditioner. Furniture blocks the air. ${ownWind ? 'Outside, a coarser simulation (cells of about 50 cm) bends the wind around the house, the walls and the neighbours; the pressures on the openings do not come from it.' : 'Outside, the dots follow the wind simulation of this house, the same kind that gives the pressures on the openings. Opening a window does not change that wind.'}\nInsect screen: the drag of a common 18 x 16 mesh, by a published law, so it holds back more air when the wind is weak.\nPeople, stove, TV, fan and air conditioner start switched off. Each person gives ${GEAR.person} W, a stove burner ${GEAR.stove} W, a TV or computer ${GEAR.device} W (typical values). The fan does not cool the room: it makes you feel up to ${nf(GEAR.fanFeel, 1)} °C cooler when it is warm. The air conditioner has the size usually sold for the room.\nHumidity: what the outside air brings, people (55 g of water an hour each), cooking, what the air conditioner dries, and what walls, furniture and cloth take up and give back, from laboratory values for each material. With a typical amount of furniture this followed the humidity measured in a real room for three days to within 1 to 3 points; the amount in your house is an assumption. Showers and wet clothes are not counted. This mode does not change the results of the analysis or the reports.`,
-      `Calculado ao vivo: o ar que passa em cada abertura (vento da hora${H.cp_source === 'cfd' ? ', com as pressões da simulação de vento desta casa' : ', com pressões genéricas: esta análise não teve simulação de vento'}, mais o ar quente que sobe) e a temperatura de cada ambiente (sol, paredes, cobertura, piso).\nÉ uma versão rápida do modelo do EnergyPlus. Conferida em três casas, a temperatura dos ambientes ficou tipicamente a 0,3 a 0,6 °C da dele.\nOs pontinhos seguem uma simulação 3D do ar dentro de cada ambiente, em uma malha grossa de uns 25 cm, desenhada ${times} vezes mais rápida que o ar real. Ela mostra os caminhos principais, não os redemoinhos pequenos. Conferida com duas salas medidas: em uma (IEA Annex 20, a laser) errou de 6 a 10 % da velocidade de entrada do ar; em um escritório com duas pessoas, computadores e lâmpadas (MIT), errou 0,8 °C na temperatura. Não foi conferida com uma sala com fogão ou ar-condicionado. Os móveis barram o ar. ${ownWind ? 'Lá fora, uma simulação mais grossa (células de uns 50 cm) desvia o vento em volta da casa, dos muros e dos vizinhos; as pressões nas aberturas não vêm dela.' : 'Lá fora, os pontinhos seguem a simulação de vento desta casa, do mesmo tipo da que dá as pressões nas aberturas. Abrir uma janela não muda esse vento.'}\nMosquiteiro: a resistência de uma tela comum de malha 18 x 16, por uma lei publicada; por isso ele segura mais o ar quando o vento é fraco.\nPessoas, fogão, TV, ventilador e ar-condicionado começam desligados. Cada pessoa solta ${GEAR.person} W de calor, uma boca do fogão ${GEAR.stove} W, uma TV ou computador ${GEAR.device} W (valores típicos). O ventilador não esfria o ambiente: ele faz você sentir até ${nf(GEAR.fanFeel, 1)} °C a menos quando está quente. O ar-condicionado tem o tamanho que se costuma vender para o ambiente.\nUmidade: a que o ar de fora traz, a das pessoas (55 g de água por hora cada), a do fogão, a que o ar-condicionado seca e a que paredes, móveis e tecidos absorvem e devolvem, com valores de laboratório para cada material. Com uma quantidade típica de móveis, isso acompanhou por três dias a umidade medida em um quarto real, com erro de 1 a 3 pontos; a quantidade na sua casa é uma suposição. Banho e roupa molhada não entram. Este modo não muda os resultados da análise nem os relatórios.`)}</div></details>`;
+      `Calculated live: the air through every opening (wind of the hour${H.cp_source === 'cfd' ? ', with the pressures of the wind simulation of this house' : ', with generic pressures: this analysis had no wind simulation'}, plus warm air rising) and the temperature of every room (sun, walls, roof, floor).\nIt is a quick version of the EnergyPlus model. Checked on three houses, its room temperatures were typically 0.3 to 0.6 °C off EnergyPlus.\nThe dots follow a 3D simulation of the air inside each room, on a coarse grid of about 25 cm, drawn ${times} times as fast as the real air. It shows the main paths, not small swirls. Checked against two measured rooms: in one (IEA Annex 20, laser) the speeds were 6 to 10 % of the inlet speed off; in an office with two people, computers and lamps (MIT), the temperatures were 0.8 °C off. It was not checked against a room with a stove or an air conditioner. Furniture blocks the air. ${ownWind ? 'Outside, a coarser simulation (cells of about 50 cm) bends the wind around the house, the walls and the neighbours; the pressures on the openings do not come from it.' : 'Outside, the dots follow the wind simulation of this house, the same kind that gives the pressures on the openings. Opening a window does not change that wind.'}\nInsect screen: the drag of a common 18 x 16 mesh, by a published law, so it holds back more air when the wind is weak.\nPeople, stove, TV, fan and air conditioner start switched off. Each person gives ${GEAR.person} W, a stove burner ${GEAR.stove} W, a TV or computer ${GEAR.device} W (typical values). The fan does not cool the room: it makes you feel up to ${nf(GEAR.fanFeel, 1)} °C cooler when it is warm. The air conditioner has the size usually sold for the room.\nHumidity: what the outside air brings, people (55 g of water an hour each), cooking, what the air conditioner dries, and what walls, furniture and cloth take up and give back, from laboratory values for each material. With a typical amount of furniture this followed the humidity measured in a real room for three days to within 1 to 3 points; the amount in your house is an assumption. Showers and wet clothes are not counted. This mode does not change the results of the analysis or the reports.\nAir through the rooms: it tries the combinations of open and shut windows and doors with the pressure the wind makes on each opening${H.cp_source === 'cfd' ? ' (from the wind simulation of this house)' : ''} and keeps the one that brings the most outdoor air to the chosen rooms, without pulling air from the bathrooms into the house. It assumes a steady wind and windows open all the way; gusts and rain are not counted, and it was not compared with measurements in the house. The wind of now is a weather model forecast for the area (Open-Meteo), not a measurement at your door.`,
+      `Calculado ao vivo: o ar que passa em cada abertura (vento da hora${H.cp_source === 'cfd' ? ', com as pressões da simulação de vento desta casa' : ', com pressões genéricas: esta análise não teve simulação de vento'}, mais o ar quente que sobe) e a temperatura de cada ambiente (sol, paredes, cobertura, piso).\nÉ uma versão rápida do modelo do EnergyPlus. Conferida em três casas, a temperatura dos ambientes ficou tipicamente a 0,3 a 0,6 °C da dele.\nOs pontinhos seguem uma simulação 3D do ar dentro de cada ambiente, em uma malha grossa de uns 25 cm, desenhada ${times} vezes mais rápida que o ar real. Ela mostra os caminhos principais, não os redemoinhos pequenos. Conferida com duas salas medidas: em uma (IEA Annex 20, a laser) errou de 6 a 10 % da velocidade de entrada do ar; em um escritório com duas pessoas, computadores e lâmpadas (MIT), errou 0,8 °C na temperatura. Não foi conferida com uma sala com fogão ou ar-condicionado. Os móveis barram o ar. ${ownWind ? 'Lá fora, uma simulação mais grossa (células de uns 50 cm) desvia o vento em volta da casa, dos muros e dos vizinhos; as pressões nas aberturas não vêm dela.' : 'Lá fora, os pontinhos seguem a simulação de vento desta casa, do mesmo tipo da que dá as pressões nas aberturas. Abrir uma janela não muda esse vento.'}\nMosquiteiro: a resistência de uma tela comum de malha 18 x 16, por uma lei publicada; por isso ele segura mais o ar quando o vento é fraco.\nPessoas, fogão, TV, ventilador e ar-condicionado começam desligados. Cada pessoa solta ${GEAR.person} W de calor, uma boca do fogão ${GEAR.stove} W, uma TV ou computador ${GEAR.device} W (valores típicos). O ventilador não esfria o ambiente: ele faz você sentir até ${nf(GEAR.fanFeel, 1)} °C a menos quando está quente. O ar-condicionado tem o tamanho que se costuma vender para o ambiente.\nUmidade: a que o ar de fora traz, a das pessoas (55 g de água por hora cada), a do fogão, a que o ar-condicionado seca e a que paredes, móveis e tecidos absorvem e devolvem, com valores de laboratório para cada material. Com uma quantidade típica de móveis, isso acompanhou por três dias a umidade medida em um quarto real, com erro de 1 a 3 pontos; a quantidade na sua casa é uma suposição. Banho e roupa molhada não entram. Este modo não muda os resultados da análise nem os relatórios.\nPassar ar nos ambientes: testa as combinações de janelas e portas abertas e fechadas com a pressão que o vento faz em cada abertura${H.cp_source === 'cfd' ? ' (da simulação de vento desta casa)' : ''} e fica com a que leva mais ar de fora aos ambientes escolhidos, sem puxar ar dos banheiros para a casa. Supõe vento constante e janelas abertas até o fim; rajadas e chuva não entram, e não foi comparado com medições na casa. O vento de agora é a previsão de um modelo meteorológico para a região (Open-Meteo), não uma medição na sua porta.`)}</div></details>`;
     paint(true);
   }
   function paint(force) {
@@ -293,6 +359,7 @@ export function createLive(ctx, H) {
     keep(() => { $('liveTable').innerHTML = `<tr><th>${X('Room', 'Ambiente')}</th><th>${X('Feels', 'Sensação')}</th><th title="${X('against the house left as it was', 'em relação à casa deixada como estava')}">${X('Your effect', 'Seu efeito')}</th><th title="${X('air entering the room from outside and from the other rooms', 'ar que entra no ambiente, de fora e dos outros ambientes')}">${X('Air in (m³/h)', 'Ar entrando (m³/h)')}</th></tr>`
       + rooms.map((r, i) => { const T = feels(i), [c, w] = verdict(T); return `<tr class="${i === picked ? 'sel' : ''}" data-row="${i}"><td><button class="link" data-room="${i}" aria-pressed="${i === picked}">${rn(r.room)}</button></td><td>${nf(T, 1)}° <span class="chip ${c}">${w}</span></td><td>${delta(T - was(i))}</td><td>${nf(Math.round(m3h(inflow[i]) / 10) * 10)}</td></tr>`; }).join(''); });
     if ($('liveHum')) $('liveHum').innerHTML = damp(picked);
+    if (pass.plan) { const open = $('passPlan').querySelector('details')?.open; keep(() => { $('passPlan').innerHTML = planHtml(); }); if (open) $('passPlan').querySelector('details').open = true; }
     chart();
   }
   function chart() {
@@ -327,18 +394,21 @@ export function createLive(ctx, H) {
     changed(`${rn(rooms[i].room)}: ${g.people} ${X('people', 'pessoas')}${g.stove ? X(', stove', ', fogão') : ''}${g.fan ? X(', fan', ', ventilador') : ''}${g.ac ? X(`, air conditioner at ${g.set} °C`, `, ar-condicionado em ${g.set} °C`) : ''}`);
   }
   function setAll(what) {
-    if (what === 'reset') { state = initialState(H); gear = noGear(H); }
+    forget(); if (what === 'reset') { state = initialState(H); gear = noGear(H); }
     else for (const { o, k } of CTRL) { if (what === 'night') { if (o.kind === 'window' && H.rooms[o.a].kind !== 'bathroom') state[k].open = state[k].screen; } else if (what === 'open') { state[k].open = true; state[k].shutter = false; } else state[k].open = false; }
     changed({ open: X('Everything open', 'Tudo aberto'), shut: X('Everything shut', 'Tudo fechado'), night: X('Only screened windows open', 'Só janelas com tela abertas'), reset: X('As in the analysis', 'Como na análise') }[what]);
   }
-  const ACT = { leave: () => ctx.leave(), close: () => popup(null), hot: hotNight, mark: () => { ref = main.clone(); refState = copyState(state); refGear = gear.map(g => ({ ...g })); ref.solveAir(refState, wx); hist = []; paint(true); say.textContent = X('Comparing from now on', 'Comparando a partir de agora'); } };
+  const ACT = { leave: () => ctx.leave(), close: () => popup(null), hot: hotNight, goPass: () => ctx.openLive(), pass: findPass, unpass: () => { state = pass.plan.from; forget(); changed(X('Back as it was', 'De volta como estava')); }, mark: () => { ref = main.clone(); refState = copyState(state); refGear = gear.map(g => ({ ...g })); ref.solveAir(refState, wx); hist = []; paint(true); say.textContent = X('Comparing from now on', 'Comparando a partir de agora'); } };
   const press = e => {
     const b = e.target.closest('button, tr[data-row]'); if (!b) return; const d = b.dataset;
     if (d.op !== undefined) toggle(+d.op, d.key); else if (d.gear) setGear(+d.i, d.gear); else if (d.all) setAll(d.all);
+    else if (d.goal) { const g = pass.goals, set = d.goal === 'beds' ? BEDS : [+d.goal], off = set.every(i => g.has(i)); set.forEach(i => off ? g.delete(i) : g.add(i)); if (pass.plan && g.size) findPass(); else build(); }
     else if (d.act === 'pick') popup({ k: +d.i }); else if (d.act) ACT[d.act](); else if (d.room !== undefined || d.row !== undefined) { picked = +(d.room ?? d.row); build(); }
   };
   for (const box of [tab, pop, bar]) box.addEventListener('click', press);
-  tab.addEventListener('change', e => { if (e.target.id === 'liveNum') { numbers = e.target.checked; paint(true); } });
+  tab.addEventListener('change', e => { const { id, checked, value } = e.target; if (id === 'liveNum') { numbers = checked; paint(true); }
+    else if (id === 'passWind') setWind(value); else if (id === 'passDir' || id === 'passV') { if (id === 'passDir') pass.dir = +value; else pass.v = Math.min(20, Math.max(0, +value || 0)); windChanged(); if (pass.plan) findPass(); else changed(); }
+    else if (id === 'passOuter' || id === 'passScreen') { pass[id === 'passOuter' ? 'outer' : 'screened'] = checked; if (pass.plan) findPass(); } });
   bar.addEventListener('change', e => { if (e.target.id === 'liveSpeed') { speed = +e.target.value; acc = 0; ctx.changed?.(); } });
   addEventListener('keydown', e => { if (on && e.key === 'Escape' && card) popup(null); });
   const ray = new THREE.Raycaster(), mouse = new THREE.Vector2(), tmp = new THREE.Vector3(); let down = null, touches = 0;
@@ -370,7 +440,7 @@ export function createLive(ctx, H) {
     if (v === on) return; on = v; followed = false; theirs = null; group.visible = v; bar.classList.toggle('hide', !v);
     items.forEach(it => { if (it.src) it.src.mesh.visible = !v; });
     if (v) { restart(); air.forEach((f, i) => { for (let q = 3; q < f.length; q += 4) f[q] = main.Ta[i]; }); if (worker) worker.postMessage({ run: true }); else startAir(); feedAir(); P.forEach(p => { spawn(p, true); p.age = Math.random() * p.life; }); build(); }
-    else { worker?.postMessage({ run: false }); popup(null); if (hot) hot.proxy.visible = false; hot = null; dom.style.cursor = ''; dom.title = ''; }
+    else { forget(); pass.wind = 'clock'; todayOff(); worker?.postMessage({ run: false }); popup(null); if (hot) hot.proxy.visible = false; hot = null; dom.style.cursor = ''; dom.title = ''; }
   }
   function frame(dt, now) {
     if (!on || spinning) return;
@@ -383,11 +453,11 @@ export function createLive(ctx, H) {
   /** Called at the end of every refresh() of the viewer: draws the live values over it, and starts over when the date or time was changed by hand. */
   function afterRefresh() {
     if (!on) return;
-    if (!own && Math.abs(clockT() - main.t) > 0.02) { clearTimeout(spinning); spinning = setTimeout(() => { spinning = null; restart(); build(); ctx.changed?.(); }, 160); return; }
+    if (!own && Math.abs(clockT() - main.t) > 0.02) { clearTimeout(spinning); spinning = setTimeout(() => { spinning = null; if (todayOff()) { pass.wind = 'clock'; forget(); } restart(); build(); ctx.changed?.(); }, 160); return; }
     paint(false);
   }
   // ---- two versions side by side (compare.js): the openings, the people and machines and the clock of the other version
-  const share = () => ({ t: main.t, speed, ops: CTRL.map(({ o, k }) => ({ kind: o.kind, c: o.c, el: o.el, s: { ...state[k] } })), gear: Object.fromEntries(rooms.map((r, i) => [r.room, { ...gear[i] }])), picked: rooms[picked].room });
+  const share = () => ({ t: main.t, speed, wind: main.hold, dT: main.dT, patm: H.patm, ops: CTRL.map(({ o, k }) => ({ kind: o.kind, c: o.c, el: o.el, s: { ...state[k] } })), gear: Object.fromEntries(rooms.map((r, i) => [r.room, { ...gear[i] }])), picked: rooms[picked].room });
   let theirs = null, followed = false;
   function follow(q) {
     const first = !followed || Math.abs(q.t - main.t) > 3; followed = true; if (first) { S.doy = Math.floor(q.t / 24) + 1; S.hour = q.t % 24; restart(); } main.t = ref.t = q.t; acc = 0; speed = q.speed;
@@ -397,8 +467,8 @@ export function createLive(ctx, H) {
       state[k].open = m.p.s.open;                         // open or shut goes with the other version; a screen or a shutter only when somebody changed it there, because that can be the very difference between the two
       for (const key of ['screen', 'shutter']) { const w = was?.ops[m.i]; if (w && w.s[key] !== m.p.s[key]) state[k][key] = m.p.s[key]; else if (!was) state[k][key] = base[k][key]; }
     }
-    rooms.forEach((r, i) => { if (q.gear[r.room]) gear[i] = { ...q.gear[r.room] }; }); main.solveAir(state, wx); dirty = true; lastField = 0; paint(true);
+    rooms.forEach((r, i) => { if (q.gear[r.room]) gear[i] = { ...q.gear[r.room] }; }); main.hold = ref.hold = q.wind || null; main.dT = ref.dT = q.dT || 0; H.patm = q.patm || KPA; wx = main.weather(main.t); main.solveAir(state, wx); ref.solveAir(refState, wx); dirty = true; lastField = 0; paint(true);
   }
   const RANK = { bedroom: 0, living: 1, kitchen: 2 }, roomList = () => rooms.map((r, i) => ({ r, i })).sort((a, b) => (RANK[a.r.kind] ?? 3) - (RANK[b.r.kind] ?? 3) || a.i - b.i).map(q => q.r.room), feelsIn = room => roomIx[room] === undefined || !main ? null : feels(roomIx[room]);
-  return { share, follow, roomList, feelsIn, enable, frame, afterRefresh, relabel: () => { arrows.forEach(a => { a.txt = ''; }); if (on) { build(); if (card) popup(card); } }, closeCard: () => popup(null), labels: () => on ? arrows.filter(a => a.sp.visible).map(a => a.sp) : [], toggle, setAll, setGear, popup, get gear() { return gear; }, get air() { return air; }, get airMs() { return airMs; }, get airRuns() { return airRuns; }, get on() { return on; }, get main() { return main; }, get ref() { return ref; }, get state() { return state; }, items, CTRL, set speed(v) { speed = v; }, screenOf: k => onScreen(items.find(i => i.k === k)) };
+  return { share, follow, roomList, feelsIn, enable, frame, afterRefresh, relabel: () => { arrows.forEach(a => { a.txt = ''; }); if (on) { build(); if (card) popup(card); } }, closeCard: () => popup(null), get pass() { return pass; }, setWind, findPass, labels: () => on ? arrows.filter(a => a.sp.visible).map(a => a.sp) : [], toggle, setAll, setGear, popup, get gear() { return gear; }, get air() { return air; }, get airMs() { return airMs; }, get airRuns() { return airRuns; }, get on() { return on; }, get main() { return main; }, get ref() { return ref; }, get state() { return state; }, items, CTRL, set speed(v) { speed = v; }, screenOf: k => onScreen(items.find(i => i.k === k)) };
 }
