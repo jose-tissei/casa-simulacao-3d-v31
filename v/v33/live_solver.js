@@ -107,10 +107,13 @@ export class LiveHouse {
     const beam = s[2] > 0.017 ? wx.dni : 0, ghi = beam * Math.max(s[2], 0) + wx.dhi;
     let di = 0; while (di < H.days.length - 1 && Math.abs(H.days[di + 1] - doy) < Math.abs(H.days[di] - doy)) di++;
     const x = clamp(hour - 0.5, 0, 23), h0 = Math.floor(x), h1 = Math.min(h0 + 1, 23), f = x - h0;
+    const lit = (s, k) => s.charCodeAt(di * 24 + k) - 48;
+    // light the ground sends up: under a porch it lies in the shade. A roof sees no ground; files made before schema 4 have the ground all lit
+    const ground = F => F.gv ? beam * Math.max(s[2], 0) * (lit(F.gv, h0) * (1 - f) + lit(F.gv, h1) * f) / 18 + wx.dhi * F.gs : ghi * (1 - F.n[2]) / 2;
     return H.faces.map(F => {
       const cos = F.n[0] * s[0] + F.n[1] * s[1] + F.n[2] * s[2];
       const vis = ((F.vis.charCodeAt(di * 24 + h0) - 48) * (1 - f) + (F.vis.charCodeAt(di * 24 + h1) - 48) * f) / 9;
-      return { dir: cos > 0.01 ? beam * cos * vis : 0, cos, dif: wx.dhi * F.sky + 0.2 * ghi * (1 - F.n[2]) / 2 };
+      return { dir: cos > 0.01 ? beam * cos * vis : 0, cos, dif: wx.dhi * F.sky + 0.2 * ground(F) };
     });
   }
 
@@ -291,12 +294,13 @@ export class LiveHouse {
     return Object.fromEntries(Object.entries(s).map(([k, [t, a]]) => [k, a ? t / a : this.Ts[i]]));
   }
 
-  /** Openings as the analysis uses them: windows open when it is warmer inside than outside (and inside above the set point, outside at least 18 C). */
+  /** Openings as the analysis uses them: windows open when it is warmer inside than outside (outside at least 18 C, inside above the day's cool limit). */
   usual(base, wx) {
     const H = this.H, h = this.t % 24, nt = H.night || {}, [a, b] = nt.hours || [22, 7], isNight = a > b ? h >= a || h < b : h >= a && h < b;
+    const limit = Array.isArray(H.setpoint) ? H.setpoint[(Math.floor(this.t / 24) % 365 + 365) % 365] : H.setpoint;
     return base.map((s, k) => {
       const o = H.openings[k]; if (o.kind !== 'window') return s;
-      const T = this.Ta[o.a], warm = T > wx.To && T > H.setpoint && wx.To >= H.setpoint;
+      const T = this.Ta[o.a], warm = T > wx.To && T > limit && wx.To >= (H.min_out ?? limit);
       const shut = isNight && nt.close_without_screen && !s.screen && H.rooms[o.a].kind !== 'bathroom';
       const F = this._sunNow ? this._sunNow[o.face] : null, strong = F && o.shutter && F.dir + F.dif > (H.shutter_rule.W) && h >= (H.shutter_rule.hours[0]) && h < (H.shutter_rule.hours[1]);
       return { ...s, open: warm && !shut, shutter: !!(strong || (isNight && nt.shutters_down && o.shutter)) };
