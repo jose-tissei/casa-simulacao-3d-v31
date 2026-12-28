@@ -890,7 +890,23 @@ function suggestionsHtml() {
       'Estas são <b>recomendações, não obrigatórias</b>: a NBR 15220-3:2005 não tem caráter normativo (fonte: Lamberts, UFSC ECV 5161, aula 12). Sorgato (2009) testou por simulação os limites máximos de atraso térmico e os contradisse (paredes e coberturas mais pesadas se saíram melhor na zona 3); portanto, não atender ao φ é um indício, não um defeito. Os limites obrigatórios são os da NBR 15575 (aba Bom / ruim).')}</div>`;
   }
   return h;
-}function buildUp() {
+}
+function heatProductsHtml(HP) {      // the real product behind each heat technique, what its maker publishes, the brands without a value and the studies: every source is a link
+  if (!HP) return '';
+  const L = LANG === 'pt' ? 'pt' : 'en', link = u => `<a href="${esc(u)}" target="_blank" rel="noopener noreferrer">${esc(u.split('//')[1].replace(/^www\./, '').split('/')[0])}</a>`;
+  const kinds = { reflectance: X('reflectance', 'refletância'), emissivity: X('emissivity', 'emissividade'), conductivity: X('conductivity', 'condutividade'), shgc: X('solar factor', 'fator solar'), size: X('size', 'medida'), sri: X('only the SRI', 'só o SRI'), claim: X('figure does not add up', 'número não fecha'), none: X('no figure', 'sem número') };
+  let h = `<h3>${X('Real products, studies and sources', 'Produtos reais, estudos e fontes')}</h3><div class="small">${X('Each technique against the heat uses a real product whose maker publishes the value. Pages read on', 'Cada técnica contra o calor usa um produto real cujo fabricante publica o valor. Páginas lidas em')} ${L === 'pt' ? HP.read.split('-').reverse().join('/') : HP.read}. ${X('A reference, not a recommendation to buy.', 'É uma referência, não uma recomendação de compra.')}</div>`;
+  for (const t of HP.techniques) {
+    h += `<details class="heatp"><summary><b>${esc(t[L])}</b></summary><div class="small">${esc(t['how_' + L])} <b>${esc(t['warn_' + L])}</b></div><table><tr><th>${X('Brand and product', 'Marca e produto')}</th><th>${X('What it publishes', 'O que publica')}</th><th>${X('Source', 'Fonte')}</th></tr>`;
+    for (const p of t.products) h += `<tr><td><b>${esc(p.brand)}</b> ${esc(p.name)}</td><td style="text-align:left"><span class="chip" style="background:${['sri', 'claim', 'none'].includes(p.publishes) ? '#f2994a' : '#2e9e5b'}">${kinds[p.publishes] || esc(p.publishes)}</span> ${esc(p['value_' + L])}<div class="small mut">${esc(p['note_' + L])}</div></td><td>${link(p.url)}</td></tr>`;
+    h += '</table>';
+    if (t.not_found.length) h += `<div class="small mut">${X('Brands for which we found no published value (web searches, not proof that it does not exist)', 'Marcas em que não achamos valor publicado (buscas na internet, não prova de que não exista)')}: ${esc(t.not_found.join(', '))}.</div>`;
+    h += t.studies.length ? `<div class="small"><b>${X('Independent studies', 'Estudos independentes')}</b><ul>${t.studies.map(s => `<li>${esc(s[L])} ${link(s.url)}</li>`).join('')}</ul></div>` : `<div class="small mut">${X('No independent study that we could open and read was found for this one.', 'Não achamos estudo independente que pudéssemos abrir e ler para esta.')}</div>`;
+    h += '</details>';
+  }
+  return h;
+}
+function buildUp() {
   const R = stat.retrofits || [], cat = stat.retrofit_catalogue || {}, L = stat.leed || {};
   const th = (...c) => '<tr>' + c.map(x => `<th>${x}</th>`).join('') + '</tr>';
   let h = `<div class="small">${X('Each upgrade is simulated over the whole year and compared with the house as it is today. Roof wool lies on top of the ceiling; sealing = rubber gaskets and brush seals on frames and doors; fixed brise = horizontal projection over each window; movable blinds close when the sun on the window is strong.',
@@ -901,6 +917,7 @@ function suggestionsHtml() {
     h += `<tr><td><b>${LANG === 'pt' ? r.package_pt : r.package}</b><div class="small mut">${LANG === 'pt' ? r.what_pt : r.what_en}</div></td><td>${nf(r['avg_comfort_%'], 1)}%</td><td>${nf(r.avg_peak_T, 1)}°C</td><td>${CUR} ${nf(r.cooling_cost_year)}</td>${HEAT ? `<td>${CUR} ${nf(r.heating_cost_year)}</td>` : ''}<td><span class="chip" style="background:${col}">${d > 0 ? '+' : ''}${CUR} ${nf(d)}</span></td></tr>`;
   }
   h += `</table><div class="small mut">${X('Negative = saving per year. Upgrade prices are not included: divide a quotation by the yearly saving to get the payback time.', 'Negativo = economia por ano. Os preços das melhorias não estão incluídos: divida um orçamento pela economia anual para obter o retorno.')}</div>`;
+  h += heatProductsHtml(stat.heat_products);
   // packages aimed at named windows / walls: what they target and the rooms concerned, base vs package in both engines (targeted-retrofits T12)
   const RT = stat.retrofit_targets || {};
   if (Object.keys(RT).length) {
