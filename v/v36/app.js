@@ -3,6 +3,7 @@ import { OrbitControls } from './vendor/OrbitControls.js';
 import { createCompare, paintFigure, frames } from './compare.js';
 import { createPage, cv, mix, hhmm } from './page.js';
 import { createTags } from './tags.js';
+import { useYear, useHours } from './engine.js';
 
 const EMBED = new URLSearchParams(location.search).has('embed');      // shown inside another copy of this page, which moves the camera and the clock (compare.js)
 if (EMBED) document.body.classList.add('embed');
@@ -13,6 +14,10 @@ const [geo, hourly, stat, engineModels] = await Promise.all([
   fetch('data/static.json').then(r => r.json()),
   fetch('data/engine_models.json').then(r => r.ok ? r.json() : null).catch(() => null),
 ]);
+
+// temperatures, comfort and bill: of EnergyPlus when the analysis has it (features/one-engine)
+const EPLUS = useYear(stat), askHours = () => fetch('data/energyplus.json', { cache: 'no-store' }).catch(() => null), takeHours = async r => r?.status === 200 && useHours(stat, hourly, await r.json().catch(() => null));
+const firstHours = EPLUS ? await askHours() : null; await takeHours(firstHours);
 
 const CUR = stat.project.currency || 'R$';
 const st = () => stat.project.season_text[LANG];                           // {sum, win}: months of the summer / winter in this hemisphere
@@ -480,25 +485,26 @@ function roomLevels(room) {         // levels (0-4) of every rated check for a r
 }
 
 const SCHED_KIND = { bedroom: ['bedrooms', 'dormitórios'], living: ['living', 'sala'], kitchen: ['kitchen', 'cozinha'] };
+const THERMAL = EPLUS ? 'energyplus' : 'fast', UPG = () => stat.upgrades || stat.retrofits || [];
 function coolingTable() {
   const A = stat.cooling_assumptions, tar = nf(A.tariff_BRL_per_kWh, 2), H = A.heating || {};
   const sched = Object.entries(SCHED_KIND).map(([k, [en, pt]]) => `${X(en, pt)} ${A.schedules[k]}`).join(', ');
-  let h = `<h3>${X('Cost of cooling in summer (air conditioner)', 'Custo de refrigerar no verão (ar-condicionado)')}</h3>${etag('fast')}<div class="small">`
+  let h = `<h3>${X('Cost of cooling in summer (air conditioner)', 'Custo de refrigerar no verão (ar-condicionado)')}</h3>${etag(THERMAL)}<div class="small">`
         + X(`Electricity to hold each room at ${A.setpoint_C} °C while it is in use (${sched}). Efficiency COP ${nf(A.COP, 1)}, tariff <b>${CUR} ${tar}/kWh</b> (assumption).`,
             `Eletricidade para manter cada ambiente a ${A.setpoint_C} °C enquanto está em uso (${sched}). Eficiência COP ${nf(A.COP, 1)}, tarifa de <b>${CUR} ${tar}/kWh</b> (suposição).`) + '</div>';
   h += `<table><tr><th>${X('Room', 'Ambiente')}</th><th>kWh / ${X('year', 'ano')}</th><th>${CUR} / ${X('year', 'ano')}</th><th>${CUR} ${st().sum}</th><th>${X('Level', 'Nível')}</th></tr>`;
   for (const r of stat.cooling.filter(x => x.schedule !== 'not cooled'))
-    h += `<tr><td>${rn(r.room)}<div class="small mut">${r.cooling_hours} h ${X('on', 'ligado')} · ${X('peak', 'pico')} ${nf(r.peak_cooling_kW, 1)} kW → ${nf(r.suggested_AC_BTU_h)} BTU/h</div></td><td>${nf(r.electricity_kWh_year)}</td><td>${CUR} ${nf(r.cost_BRL_year)}</td><td>${CUR} ${nf(r.cost_BRL_summer_Dec_Feb)}</td><td>${chip('cooling_kwh_m2', r.kWh_per_m2_year)}</td></tr>`;
+    h += `<tr><td>${rn(r.room)}<div class="small mut">${[r.peak_cooling_kW == null ? '' : `${nf(r.cooling_hours)} h ${X('on', 'ligado')} · ${X('peak', 'pico')} ${nf(r.peak_cooling_kW, 1)} kW`, r.suggested_AC_BTU_h ? X(`unit of ${nf(r.suggested_AC_BTU_h)} BTU/h`, `aparelho de ${nf(r.suggested_AC_BTU_h)} BTU/h`) : ''].filter(Boolean).join(' · ')}</div></td><td>${nf(r.electricity_kWh_year)}</td><td>${CUR} ${nf(r.cost_BRL_year)}</td><td>${r.cost_BRL_summer_Dec_Feb == null ? '–' : `${CUR} ${nf(r.cost_BRL_summer_Dec_Feb)}`}</td><td>${chip('cooling_kwh_m2', r.kWh_per_m2_year)}</td></tr>`;
   h += `<tr><td><b>Total</b></td><td><b>${nf(A.electricity_kWh_year)}</b></td><td><b>${CUR} ${nf(A.cost_BRL_year)}</b></td><td></td><td></td></tr></table>`;
-  h += `<div class="small mut">${X('Sensible cooling only (no dehumidification), so real bills are higher. The peak kW is the heat to remove at the hottest hour; BTU/h adds 10% margin and rounds up to a catalogue size. 1 kW = 3,412 BTU/h.',
-        'Só refrigeração sensível (sem desumidificação), então as contas reais são maiores. O pico em kW é o calor a retirar na hora mais quente; o BTU/h soma 10% de margem e arredonda para um tamanho de catálogo. 1 kW = 3.412 BTU/h.')}</div>`;
+  h += `<div class="small mut">${X('Sensible cooling only (no dehumidification), so real bills are higher. The peak kW is the heat to remove at the hottest hour; BTU/h adds 10% margin and rounds up to a catalogue size. 1 kW = 3,412 BTU/h.' + (EPLUS ? ' The size of the unit is the larger of the two calculations, so that it is not too small; confirm it with the installer.' : ''),
+        'Só refrigeração sensível (sem desumidificação), então as contas reais são maiores. O pico em kW é o calor a retirar na hora mais quente; o BTU/h soma 10% de margem e arredonda para um tamanho de catálogo. 1 kW = 3.412 BTU/h.' + (EPLUS ? ' O tamanho do aparelho é o maior entre os dois cálculos, para não faltar; confirme com o instalador.' : ''))}</div>`;
   if (H.enabled) {
-    h += `<h3>${X('Cost of heating in winter', 'Custo de aquecer no inverno')}</h3>${etag('fast')}<div class="small">`
+    h += `<h3>${X('Cost of heating in winter', 'Custo de aquecer no inverno')}</h3>${etag(THERMAL)}<div class="small">`
        + X(`Fuel or electricity to hold each room at ${H.setpoint_C} °C while it is in use. Efficiency ${nf(H.efficiency, 2)}, price <b>${CUR} ${nf(H.price_per_kWh, 2)}/kWh</b>.`,
            `Combustível ou eletricidade para manter cada ambiente a ${H.setpoint_C} °C enquanto está em uso. Eficiência ${nf(H.efficiency, 2)}, preço de <b>${CUR} ${nf(H.price_per_kWh, 2)}/kWh</b>.`) + '</div>';
     h += `<table><tr><th>${X('Room', 'Ambiente')}</th><th>kWh / ${X('year', 'ano')}</th><th>${CUR} / ${X('year', 'ano')}</th><th>${X('Peak kW', 'Pico kW')}</th><th>${X('Level', 'Nível')}</th></tr>`;
     for (const r of stat.cooling.filter(x => x.heating_fuel_kWh_year > 0))
-      h += `<tr><td>${rn(r.room)}</td><td>${nf(r.heating_fuel_kWh_year)}</td><td>${CUR} ${nf(r.heating_cost_year)}</td><td>${nf(r.peak_heating_kW, 1)}</td><td>${chip('heating_kwh_m2', r.heating_kWh_per_m2_year)}</td></tr>`;
+      h += `<tr><td>${rn(r.room)}</td><td>${nf(r.heating_fuel_kWh_year)}</td><td>${CUR} ${nf(r.heating_cost_year)}</td><td>${r.peak_heating_kW == null ? '–' : nf(r.peak_heating_kW, 1)}</td><td>${chip('heating_kwh_m2', r.heating_kWh_per_m2_year)}</td></tr>`;
     h += `<tr><td><b>Total</b></td><td><b>${nf(H.fuel_kWh_year)}</b></td><td><b>${CUR} ${nf(H.cost_year)}</b></td><td></td><td></td></tr></table>`;
   }
   if (COLD) h += `<div class="warn">${X('Cold climate: the adaptive comfort model does not apply, so the comfortable-hours percentage is shown but not rated; use the heating energy instead.',
@@ -509,7 +515,7 @@ function coolingTable() {
 // The answer most people come for, before the tables: how hot each bedroom gets and what helps most
 function roomCards() {
   const beds = stat.comfort.filter(r => kindOf(r.room) === 'bedroom' && hourly.rooms[r.room]); if (!beds.length) return '';
-  const best = (stat.retrofits || []).filter(r => r.package !== 'Base' && r.d_comfort_pts > 0.05).sort((a, b) => b.d_comfort_pts - a.d_comfort_pts)[0];
+  const best = UPG().filter(r => r.package !== 'Base' && r.d_comfort_pts > 0.05).sort((a, b) => b.d_comfort_pts - a.d_comfort_pts)[0];
   let h = `<h3>${X('Your bedrooms, in short', 'Seus quartos, em resumo')}</h3><div class="cards">`;
   for (const r of beds) {
     const T = hourly.rooms[r.room]; let k = 0; T.forEach((v, i) => { if (v > T[k]) k = i; });
@@ -555,7 +561,7 @@ function buildYear() {
   h += `</table><div class="small mut">${X('NBR 15575-4: openable area at least 7% of the floor; glass at most 20% unless shaded. Openable assumes a sliding window opens half.',
     'NBR 15575-4: área abrível de pelo menos 7% do piso; vidro de no máximo 20%, salvo se sombreado. “Abrível” supõe que uma janela de correr abre metade.')}</div>`;
   h += coolingTable();
-  h += `<h3>${X('Temperature comfort over the year', 'Conforto térmico ao longo do ano')}</h3>${etag('fast')}<table>${th(room, X('Comfortable', 'Confortável'), X('Too hot', 'Quente demais'), X('Too cold', 'Frio demais'))}`;
+  h += `<h3>${X('Temperature comfort over the year', 'Conforto térmico ao longo do ano')}</h3>${etag(THERMAL)}<table>${th(room, X('Comfortable', 'Confortável'), X('Too hot', 'Quente demais'), X('Too cold', 'Frio demais'))}`;
   for (const r of stat.comfort) h += `<tr><td>${rn(r.room)}</td><td>${nf(r['comfort80_%'], 0)}% ${chip('comfort_pct', r['comfort80_%'])}</td><td>${nf(r.too_hot_hours)} h</td><td>${nf(r.too_cold_hours)} h</td></tr>`;
   const dd = stat.design_days;
   h += `</table><h3>${X('NBR 15575 design days', 'Dias de projeto da NBR 15575')} (${dateStr(dd.hottest_day_iso)}: ${nf(dd.outdoor_max_on_hottest_day_C, 1)}°C ${X('max outside', 'máx. externa')} · ${dateStr(dd.coldest_day_iso)}: ${nf(dd.outdoor_min_on_coldest_day_C, 1)}°C ${X('min', 'mín.')})</h3>${etag('fast')}`;
@@ -577,7 +583,7 @@ function buildYear() {
 
 // Summary of the studies the room table above does not cover; a line is left out when its study did not run
 function otherStudies() {
-  const rows = [], NB = stat.nbr15575, VS = stat.ventilation, RT = stat.retrofits || [], L = stat.leed, B = stat.biophilia;
+  const rows = [], NB = stat.nbr15575, VS = stat.ventilation, RT = UPG(), L = stat.leed, B = stat.biophilia;
   const tabUp = X('Upgrades tab', 'aba Melhorias'), tabBio = X('Biophilia tab', 'aba Biofilia');
   if (NB && NB.base) {
     const b = NB.base, LVN = { M: X('Minimum', 'Mínimo'), I: X('Intermediate', 'Intermediário'), S: X('Superior', 'Superior'), 'not met': X('Not met', 'Não atendido') };
@@ -783,8 +789,8 @@ function buildUp() {
   const th = (...c) => '<tr>' + c.map(x => `<th>${x}</th>`).join('') + '</tr>';
   let h = `<div class="small">${X('Each upgrade is simulated over the whole year and compared with the house as it is today. Roof wool lies on top of the ceiling; sealing = rubber gaskets and brush seals on frames and doors; fixed brise = horizontal projection over each window; movable blinds close when the sun on the window is strong.',
     'Cada melhoria é simulada no ano inteiro e comparada com a casa como ela é hoje. A lã fica sobre o forro; vedação = borrachas e escovas nas esquadrias e portas; brise fixo = projeção horizontal sobre cada janela; persianas móveis fecham quando o sol na janela é forte.')}</div>`;
-  h += `<h3>${X('Results by upgrade', 'Resultados por melhoria')}</h3>${etag('fast')}<table>${th(X('Upgrade', 'Melhoria'), X('Comfort', 'Conforto'), X('Hottest', 'Máxima'), X(`Cooling ${CUR}/yr`, `Resfriamento ${CUR}/ano`), ...(HEAT ? [X(`Heating ${CUR}/yr`, `Aquecimento ${CUR}/ano`)] : []), X('Bill change', 'Variação da conta'))}`;
-  for (const r of R) {
+  h += `<h3>${X('Results by upgrade', 'Resultados por melhoria')}</h3>${etag(THERMAL)}<table>${th(X('Upgrade', 'Melhoria'), X('Comfort', 'Conforto'), X('Hottest', 'Máxima'), X(`Cooling ${CUR}/yr`, `Resfriamento ${CUR}/ano`), ...(HEAT ? [X(`Heating ${CUR}/yr`, `Aquecimento ${CUR}/ano`)] : []), X('Bill change', 'Variação da conta'))}`;
+  for (const r of UPG()) {
     const d = r.d_total_cost, col = d < -1 ? 'var(--l4)' : 'var(--yout)';
     h += `<tr><td><b>${LANG === 'pt' ? r.package_pt : r.package}</b><div class="small mut">${LANG === 'pt' ? r.what_pt : r.what_en}</div></td><td>${nf(r['avg_comfort_%'], 1)}%</td><td>${nf(r.avg_peak_T, 1)}°C</td><td>${CUR} ${nf(r.cooling_cost_year)}</td>${HEAT ? `<td>${CUR} ${nf(r.heating_cost_year)}</td>` : ''}<td><span class="chip" style="background:${col}">${d > 0 ? '+' : ''}${CUR} ${nf(d)}</span></td></tr>`;
   }
@@ -814,10 +820,10 @@ function buildUp() {
     }
   }
   const CA = stat.cooling_assumptions, src = [
-    [X('Comfort', 'Conforto'), X('Share of the 8,760 hours in which the operative temperature (mean of air and surface temperature) is inside the 80% band of the ASHRAE 55 adaptive model; average of the rooms, without air conditioning or heating. The PHFT of the NBR 15575 section uses another band and only occupied hours.', 'Parcela das 8.760 horas em que a temperatura operativa (média entre ar e superfícies) está na faixa de 80% do modelo adaptativo da ASHRAE 55; média dos ambientes, sem ar-condicionado nem aquecimento. O PHFT da seção da NBR 15575 usa outra faixa e só as horas ocupadas.'), X('Fast engine; cross-checked with EnergyPlus (below)', 'Motor rápido; conferido com o EnergyPlus (abaixo)'), X('Medium: good for ranking upgrades, the absolute percentage is approximate.', 'Média: boa para ordenar melhorias, o percentual absoluto é aproximado.')],
-    [X('Hottest', 'Máxima'), X('Highest operative temperature of the year in each room, averaged over the rooms; one hour of a typical weather year, so real heat waves are hotter.', 'Maior temperatura operativa do ano em cada ambiente, em média dos ambientes; uma hora de um ano climático típico, ondas de calor reais são mais quentes.'), X('Fast engine', 'Motor rápido'), X('Medium-low: a single extreme hour is sensitive to the weather file.', 'Média-baixa: uma única hora extrema é sensível ao arquivo climático.')],
-    [X(`Cooling ${CUR}/yr`, `Resfriamento ${CUR}/ano`), X(`Heat removed by an air conditioner holding ${CA.setpoint_C} °C in the hours each room kind is used, divided by the efficiency (COP ${nf(CA.COP, 1)}) and multiplied by the tariff (${CUR} ${nf(CA.tariff_BRL_per_kWh, 2)}/kWh, an assumption).`, `Calor retirado por um ar-condicionado que mantém ${CA.setpoint_C} °C nas horas de uso de cada tipo de ambiente, dividido pela eficiência (COP ${nf(CA.COP, 1)}) e multiplicado pela tarifa (${CUR} ${nf(CA.tariff_BRL_per_kWh, 2)}/kWh, suposição).`), X('Fast engine (energy); tariff and COP are assumptions', 'Motor rápido (energia); tarifa e COP são suposições'), X('Low: an order of magnitude and a way to compare upgrades; EnergyPlus gives roughly half of this energy.', 'Baixa: ordem de grandeza e forma de comparar melhorias; o EnergyPlus dá cerca de metade desta energia.')],
-    [X('Bill change', 'Variação da conta'), X('Cooling (and heating, when enabled) cost of the upgrade minus that of the house as it is. Negative = saving.', 'Custo de resfriamento (e de aquecimento, quando ativado) da melhoria menos o da casa como está. Negativo = economia.'), X('Fast engine', 'Motor rápido'), X('Low-medium: the difference between upgrades is more reliable than the absolute value.', 'Baixa-média: a diferença entre melhorias é mais confiável que o valor absoluto.')]];
+    [X('Comfort', 'Conforto'), X('Share of the 8,760 hours in which the operative temperature (mean of air and surface temperature) is inside the 80% band of the ASHRAE 55 adaptive model; average of the rooms, without air conditioning or heating. The PHFT of the NBR 15575 section uses another band and only occupied hours.', 'Parcela das 8.760 horas em que a temperatura operativa (média entre ar e superfícies) está na faixa de 80% do modelo adaptativo da ASHRAE 55; média dos ambientes, sem ar-condicionado nem aquecimento. O PHFT da seção da NBR 15575 usa outra faixa e só as horas ocupadas.'), EPLUS ? 'EnergyPlus' : X('Fast engine', 'Motor rápido'), X('Medium: good for ranking upgrades, the absolute percentage is approximate.', 'Média: boa para ordenar melhorias, o percentual absoluto é aproximado.')],
+    [X('Hottest', 'Máxima'), X('Highest operative temperature of the year in each room, averaged over the rooms; one hour of a typical weather year, so real heat waves are hotter.', 'Maior temperatura operativa do ano em cada ambiente, em média dos ambientes; uma hora de um ano climático típico, ondas de calor reais são mais quentes.'), EPLUS ? 'EnergyPlus' : X('Fast engine', 'Motor rápido'), X('Medium-low: a single extreme hour is sensitive to the weather file.', 'Média-baixa: uma única hora extrema é sensível ao arquivo climático.')],
+    [X(`Cooling ${CUR}/yr`, `Resfriamento ${CUR}/ano`), X(`Heat removed by an air conditioner holding ${CA.setpoint_C} °C in the hours each room kind is used, divided by the efficiency (COP ${nf(CA.COP, 1)}) and multiplied by the tariff (${CUR} ${nf(CA.tariff_BRL_per_kWh, 2)}/kWh, an assumption).`, `Calor retirado por um ar-condicionado que mantém ${CA.setpoint_C} °C nas horas de uso de cada tipo de ambiente, dividido pela eficiência (COP ${nf(CA.COP, 1)}) e multiplicado pela tarifa (${CUR} ${nf(CA.tariff_BRL_per_kWh, 2)}/kWh, suposição).`), EPLUS ? X('EnergyPlus (energy); tariff and COP are assumptions', 'EnergyPlus (energia); tarifa e COP são suposições') : X('Fast engine (energy); tariff and COP are assumptions', 'Motor rápido (energia); tarifa e COP são suposições'), X('Low: an order of magnitude and a way to compare upgrades. Two calculation methods can differ by a factor of two.', 'Baixa: ordem de grandeza e forma de comparar melhorias. Dois métodos de cálculo podem diferir em até o dobro.')],
+    [X('Bill change', 'Variação da conta'), X('Cooling (and heating, when enabled) cost of the upgrade minus that of the house as it is. Negative = saving.', 'Custo de resfriamento (e de aquecimento, quando ativado) da melhoria menos o da casa como está. Negativo = economia.'), EPLUS ? 'EnergyPlus' : X('Fast engine', 'Motor rápido'), X('Low-medium: the difference between upgrades is more reliable than the absolute value.', 'Baixa-média: a diferença entre melhorias é mais confiável que o valor absoluto.')]];
   h += `<div class="small mut" style="margin-top:6px">${X('Where the numbers of the table come from:', 'De onde vêm os números da tabela:')}</div><table>${th(X('Column', 'Coluna'), X('How it is calculated', 'Como é calculada'), X('Engine', 'Motor'), X('How far to trust it', 'Quanto confiar'))}${src.map(r => `<tr><td><b>${r[0]}</b></td>${r.slice(1).map(c => `<td style="text-align:left">${c}</td>`).join('')}</tr>`).join('')}</table>`;
   h += suggestionsHtml();
   const wm = stat.retrofit_wool || [];  if (wm.length) {
@@ -1273,8 +1279,12 @@ function zoneUnder(e) { const r = renderer.domElement.getBoundingClientRect(); r
 function setLang(l) {
   LANG = l; SC = stat.scales[l]; if (!EMBED) localStorage.setItem('lang', l);
   compassText().forEach(([t], i) => compassMarks[i].set(t)); sunMarks.forEach(q => q.m.set(q.text()));
-  page.relabel(); for (const k of Object.keys(BUILD)) build(k); live?.relabel(); cmp?.relabel(); refresh();
+  page.relabel(); redraw();
 }
+function redraw() { for (const k of Object.keys(BUILD)) build(k); live?.relabel(); cmp?.relabel(); refresh(); }
+/** An analysis made before the hours of EnergyPlus were kept: the program works them out once (202 meanwhile, about two minutes) and they come in without a reload. */
+async function lateHours() { for (let n = 0; n < 240; n++) { await new Promise(f => setTimeout(f, 5000)); const r = await askHours(); if (r?.status === 202) continue; if (await takeHours(r)) { page.recount(); redraw(); if (EMBED) parent.__viewer?.refresh(); } return; } }
+if (firstHours?.status === 202) lateHours();
 fetch('reports/Relatorio_Casa.pdf', { method: 'HEAD' }).then(r => { hasPdf = r.ok; if (r.ok) page.relabel(); }).catch(() => {});
 sunMarks.forEach(q => q.m.set(q.text()));
 // optional deep link, e.g. index.html#doy=355&hour=15&ask=temp&view=top&ghost=0&labels=0&room=Kitchen ; the older names (ov, tab, live, bio) still work

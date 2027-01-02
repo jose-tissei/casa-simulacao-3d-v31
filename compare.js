@@ -4,6 +4,7 @@
 // the warnings, come from data/versions.json and data/compare-<id>.json (webapp/api, or tools/publish_viewer.py for the public page).
 import * as THREE from 'three';
 import { cv, ic, mix } from './page.js';
+import { coldHours } from './engine.js';
 
 // ------------------------------------------------------------ the main figures: few, in the words of who lives in the house
 const mean = a => a.length ? a.reduce((s, v) => s + v, 0) / a.length : null;
@@ -11,7 +12,7 @@ const mean = a => a.length ? a.reduce((s, v) => s + v, 0) / a.length : null;
 export const FIGURES = [
   { id: 'hot', metric: 'too_hot_hours', engines: ['energyplus', 'fast'], of: mean, better: 'lower', d: 0, unit: ' h', en: ['Too hot', 'hours a year above the comfort band, average of the bedrooms'], pt: ['Quente demais', 'horas por ano acima da faixa de conforto, média dos quartos'] },
   { id: 'peak', metric: 'max_T', engines: ['energyplus', 'fast'], of: a => a.length ? Math.max(...a) : null, better: 'lower', d: 1, unit: ' °C', en: ['Hottest moment', 'highest temperature of the year in the bedrooms'], pt: ['Pico de calor', 'temperatura mais alta do ano nos quartos'] },
-  { id: 'cold', metric: 'too_cold_hours', engines: ['page'], of: mean, better: 'lower', d: 0, unit: ' h', en: ['Too cold', 'hours a year below the comfort band, average of the bedrooms'], pt: ['Frio demais', 'horas por ano abaixo da faixa de conforto, média dos quartos'] },
+  { id: 'cold', metric: 'too_cold_hours', engines: ['energyplus', 'fast'], own: true, of: mean, better: 'lower', d: 0, unit: ' h', en: ['Too cold', 'hours a year below the comfort band, average of the bedrooms'], pt: ['Frio demais', 'horas por ano abaixo da faixa de conforto, média dos quartos'] },
   { id: 'air', metric: 'vent_ach_hot', engines: ['ventilation'], of: mean, better: 'higher', d: 1, unit: [' times/h', ' vezes/h'], en: ['Fresh air', 'times per hour the air of the bedrooms is renewed in the hot hours, windows open'], pt: ['Ar novo', 'vezes por hora que o ar dos quartos se renova nas horas quentes, com as janelas abertas'] },
   { id: 'light', metric: 'sDA300_pct', engines: ['radiance'], of: 'house', better: 'higher', d: 0, unit: ' %', en: ['Daylight, with blinds', 'share of the floor with enough daylight at least half of the time (sDA300)'], pt: ['Luz natural, com persiana', 'parte do piso com luz natural suficiente em pelo menos metade do tempo (sDA300)'] },
   { id: 'cost', metric: 'cooling_kWh_year', engines: ['energyplus', 'fast'], of: 'house', better: 'lower', d: 0, unit: 'money', en: ['Air conditioning', 'electricity bill of the air conditioners in a year'], pt: ['Ar-condicionado', 'conta de luz do ar-condicionado em um ano'] },
@@ -19,14 +20,14 @@ export const FIGURES = [
 const NOISE = { hot: 3, peak: 0.15, cold: 3, air: 0.1, light: 0.5, cost: 10 };      // a smaller difference is shown as "same" (as is one under the noise the analysis itself states)
 const has = (m, engine, metric) => [m.house || [], ...Object.values(m.rooms || {})].some(l => l.some(q => q.engine === engine && q.id === metric && q.value !== null));
 
-/** Figures of one version. m: metrics.json; page: {comfort: [{room, too_cold_hours}], beds: [names], tariff}; engineOf(figure): the engine to read. -> {hot: {value, rooms: {name: v}, noise}, ...} */
-export function figuresOf(m, page, engineOf = f => f.engines.find(e => e === 'page' || has(m, e, f.metric))) {
+/** Figures of one version. m: metrics.json; page: {cold: {engine: {room: hours}} (the analysis keeps them only there), beds: [names], tariff}; engineOf(figure): the engine to read. -> {hot: {value, rooms: {name: v}, noise}, ...} */
+export function figuresOf(m, page, engineOf = f => f.engines.find(e => f.own ? page.cold?.[e] : has(m, e, f.metric))) {
   const out = {};
   for (const f of FIGURES) {
     const e = engineOf(f); if (!e) continue; const rooms = {}; let noise = 0;
-    if (e === 'page') { for (const r of page.comfort || []) if (Number.isFinite(+r[f.metric])) rooms[r.room] = +r[f.metric]; }
+    if (f.own) Object.assign(rooms, page.cold?.[e]);
     else for (const [room, list] of Object.entries(m.rooms || {})) { const x = list.find(q => q.engine === e && q.id === f.metric); if (x && x.value !== null) { rooms[room] = x.value; noise = Math.max(noise, x.noise_rel || 0); } }
-    const house = e !== 'page' ? (m.house || []).find(q => q.engine === e && q.id === f.metric) : null, k = f.unit === 'money' ? page.tariff || 1 : 1;
+    const house = !f.own ? (m.house || []).find(q => q.engine === e && q.id === f.metric) : null, k = f.unit === 'money' ? page.tariff || 1 : 1;
     const beds = (page.beds || []).filter(r => rooms[r] !== undefined).map(r => rooms[r]), value = f.of === 'house' ? house?.value ?? null : beds.length ? f.of(beds) : house?.value ?? null;
     if (value === null) continue;
     out[f.id] = { value: value * k, rooms: Object.fromEntries(Object.entries(rooms).map(([r, v]) => [r, v * k])), noise: Math.max(noise, house?.noise_rel || 0), engine: e };
@@ -34,7 +35,7 @@ export function figuresOf(m, page, engineOf = f => f.engines.find(e => e === 'pa
   return out;
 }
 /** The engine both versions have, so that a difference is never one of method. Another source of wind pressures leaves the fresh air out. */
-export const commonEngine = (a, b) => f => a.wind_cp && b.wind_cp && a.wind_cp !== b.wind_cp && f.engines[0] === 'ventilation' ? undefined : f.engines.find(e => e === 'page' || (has(a, e, f.metric) && has(b, e, f.metric)));
+export const commonEngine = (a, b, pa = {}, pb = {}) => f => a.wind_cp && b.wind_cp && a.wind_cp !== b.wind_cp && f.engines[0] === 'ventilation' ? undefined : f.engines.find(e => f.own ? pa.cold?.[e] && pb.cold?.[e] : has(a, e, f.metric) && has(b, e, f.metric));
 /** 'same' | 'better' | 'worse' of b against a. */
 export function verdictOf(id, a, b, noise = 0) {
   const f = FIGURES.find(q => q.id === id), d = b - a;
@@ -88,12 +89,12 @@ export async function createCompare(ctx) {
   const { S, $, stat, hourly, scene, page, zoneNames, roomOf, esc, rn, nf } = ctx, X = (e, p) => ctx.X(e, p), toast = page.toast;
   const get = u => fetch(u).then(r => r.ok ? r.json() : null).catch(() => null);
   const [metrics, list] = await Promise.all([get('data/metrics.json'), get('data/versions.json')]);
-  const base = st => ({ comfort: st.comfort, beds: Object.keys(st.room_kind || {}).filter(r => st.room_kind[r] === 'bedroom'), tariff: st.cooling_assumptions?.tariff_BRL_per_kWh });
+  const base = st => ({ cold: coldHours(st), beds: Object.keys(st.room_kind || {}).filter(r => st.room_kind[r] === 'bedroom'), tariff: st.cooling_assumptions?.tariff_BRL_per_kWh });
   const others = (list?.versions || []).filter(v => v.id !== list.current), me = list?.versions?.find(v => v.id === list.current), strip = $('strip'), tab = $('tab-cmp'), frame = $('twin');
   if (!metrics && !others.length) return null;
   const nameA = () => me?.version || stat.project.version || X('This one', 'Esta');
-  // alone, the strip shows the numbers of the same calculation as the answers of the page; beside another version, those of the best engine both have
-  const alone = () => metrics ? figuresOf(metrics, base(stat), f => [...f.engines].reverse().find(e => e === 'page' || has(metrics, e, f.metric))) : {};
+  // the strip shows the numbers of the same calculation as the answers of the page; beside another version, those of the best one both have
+  const alone = () => metrics ? figuresOf(metrics, base(stat)) : {};
   let figA = alone(), figB = null, mode = 'a', pick = 'hot', B = null, twin = null, info = null, changes = null, loading = false, ticket = 0, lastStrip = 0, was = '';
   const marks = new THREE.Group(); scene.add(marks);
 
@@ -133,14 +134,14 @@ export async function createCompare(ctx) {
   /** What the floors show in a question while two versions are compared; undefined: what the question always shows. */
   function overlayFor(v) { if (!twin || mode !== 'diff') return undefined; if (v === 'cmp') return 'fig'; if (!FIG_OF[v]) return undefined; pick = FIG_OF[v]; buildStrip(); buildTab(); return 'fig'; }
 
-  // ---- floors: the chosen figure, or the difference of what is on the screen
+  // ---- floors: the chosen figure, or the difference of what is on the screen. Temperatures of two calculations are never subtracted: when one version has no hours of EnergyPlus, both are of the quick one
   const HOURLY = { temp: { small: 0.05, floor: 1, d: 1, unit: '°', name: ['temperature', 'temperatura'], cols: ['--ycold', '--yhot'] }, lux: { small: 5, floor: 100, d: 0, unit: ' lux', name: ['daylight', 'luz natural'], cols: ['--ycold', '--hi'] }, sun: { small: 1, floor: 10, d: 0, unit: ' %', name: ['sun on the floor', 'sol no piso'], cols: ['--ycold', '--hi'] } };
   const hourlyDiff = () => mode === 'diff' && twin && !ctx.live()?.on ? HOURLY[S.overlay] : null; let range = [0, 0];
   function paint(h) {
     buildStrip();
     const q = hourlyDiff(), diff = mode === 'diff' && twin && !ctx.live()?.on; if (!showing() && !q) return false;
     if (!diff) { range = paintFigure(ctx, [pick, mode === 'b' ? figB : figA, mode === 'b' ? figA : figB]); return true; }
-    const o = S.overlay, f = fig(pick), at = (H, zn) => o === 'temp' ? H.rooms[roomOf(zn)]?.[h] : H.zones[zn]?.[o][h], rows = {};
+    const o = S.overlay, f = fig(pick), one = !!stat.hours === !!twin?.stat.hours, at = (H, zn) => o === 'temp' ? (one ? H : H.quick || H).rooms[roomOf(zn)]?.[h] : H.zones[zn]?.[o][h], rows = {};
     for (const zn of zoneNames) { const a = q ? at(hourly, zn) : figA[pick]?.rooms[roomOf(zn)], b = q ? at(twin.hourly, zn) : figB[pick]?.rooms[roomOf(zn)]; if (a !== undefined && b !== undefined) rows[zn] = b - a; }
     const top = Math.max(q ? q.floor : NOISE[pick] * 4, ...Object.values(rows).map(Math.abs)), grey = ctx.empty(); range = [-top, top];
     for (const zn of zoneNames) {
@@ -186,7 +187,7 @@ export async function createCompare(ctx) {
       if (info?.warnings?.length) h += info.warnings.map(w => `<div class="ins">${ic('tri', 'wn_')}<p>${esc(ctx.lang() === 'pt' ? w.pt : w.en)}</p></div>`).join('');
       if (location.pathname.startsWith('/results/')) h += `<p><a class="lk" target="_blank" href="/#/compare?runs=${list.current},${B.id}">${X('Every number of the two versions', 'Todos os números das duas versões')}</a></p>`;
     } else if (!loading && others.length) h += `<p class="why">${X('The other version opens in this same view: switch between the two, see only the difference, or both at once. Date, camera and open windows go together.', 'A outra versão abre nesta mesma vista: alterne entre as duas, veja só a diferença ou as duas ao mesmo tempo. Data, câmera e janelas abertas vão juntas.')}</p>`;
-    h += `<p class="why">${X(`While comparing, the numbers come from EnergyPlus when both versions have it; “too cold” comes from the quick calculation, like the other questions, which are about ${esc(nameA())}. That is why a number can differ from one question to another.`, `Ao comparar, os números vêm do EnergyPlus quando as duas versões têm; “frio demais” vem da conta rápida, como as outras perguntas, que são da ${esc(nameA())}. Por isso um número pode mudar de uma pergunta para outra.`)}</p>`;
+    if (twin && ['hot', 'cost'].some(k => figA[k]?.engine && figA[k].engine !== alone()[k]?.engine)) h += `<p class="why">${X(`One of the two was calculated without EnergyPlus. So that the comparison is fair, both numbers come from the quick calculation, and differ from the ones in the other questions, which are about ${esc(nameA())}.`, `Uma das duas foi calculada sem o EnergyPlus. Para a comparação ser justa, os números das duas vêm da conta rápida, e são diferentes dos das outras perguntas, que são da ${esc(nameA())}.`)}</p>`;
     if (tab.contains(document.activeElement) && document.activeElement.id === 'cmpWith') { tab.innerHTML = h; $('cmpWith').focus(); } else tab.innerHTML = h;
   }
   tab.addEventListener('change', e => { if (e.target.id === 'cmpWith') { if (e.target.value) start(e.target.value); else stop(); } });
@@ -204,7 +205,7 @@ export async function createCompare(ctx) {
     });
     try {
       const [w, mb, i] = await Promise.all([ready, get(`${v.url}data/metrics.json`), v.compare ? get(v.compare) : null]); if (mine !== ticket) return;
-      const eng = commonEngine(metrics || {}, mb || {}); twin = w; info = i; figA = figuresOf(metrics || {}, base(stat), eng); figB = figuresOf(mb || {}, base(w.stat), eng); if (!figA[pick]) pick = Object.keys(figA)[0] || pick;
+      const eng = commonEngine(metrics || {}, mb || {}, base(stat), base(w.stat)); twin = w; info = i; figA = figuresOf(metrics || {}, base(stat), eng); figB = figuresOf(mb || {}, base(w.stat), eng); if (!figA[pick]) pick = Object.keys(figA)[0] || pick;
       if (ctx.live()?.on) await liveChanged(true);
     } catch (e) { if (mine === ticket) { console.warn('compare', e); stop(); toast(X('The other version could not be opened.', 'Não consegui abrir a outra versão.'), 8000); } return; }
     if (mine !== ticket) return; loading = false; toast(''); setMode(ctx.live()?.on ? 'split' : 'diff'); buildTab(); ctx.refresh();
