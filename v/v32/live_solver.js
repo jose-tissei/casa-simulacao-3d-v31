@@ -371,3 +371,30 @@ export function bestAir(house, state, wx, targets, opts = {}) {
   const air = s => { h.solveAir(s, wx); return freshAir(h, targets); };
   return { state: st, before: air(state), after: air(st), action, runs, score: top.best };
 }
+
+// ---------------------------------------------------------------- one set of conditions for everything: the same house, openings, hour and weather give the same numbers, whatever button was used
+/** Real weather in the place of the typical year, for the days it covers. hourly: {time: ['2027-01-01T18:00', ...] local, temp, dew, cloud (%), wspd (m/s), wdir, dni, dhi (mean of the hour before)}.
+ *  -> {wx, from, to}: weather like live.json's, and the stretch it covers in hours of the year (to may pass 8760). Hours with a hole keep the typical year. The sky as in tools/live_house.py (Clark and Allen, from dew point and clouds). */
+export function realWeather(H, hourly) {
+  const wx = Object.fromEntries(Object.entries(H.wx).map(([k, a]) => [k, Array.from(a)])); let from = null, to = null;
+  hourly.time.forEach((s, j) => {
+    const [d, h] = s.split('T'), [, mo, da] = d.split('-').map(Number); if (mo === 2 && da === 29) return;      // the year here has 365 days
+    const t = Math.round((Date.UTC(2023, mo - 1, da) - Date.UTC(2023, 0, 1)) / 36e5) + +h.slice(0, 2), q = Object.fromEntries(['temp', 'dew', 'cloud', 'wspd', 'wdir', 'dni', 'dhi'].map(k => [k, hourly[k][j]]));
+    if (!Object.values(q).every(Number.isFinite)) return;
+    const i = (t + 8759) % 8760, dew = Math.min(q.dew, q.temp), n = clamp(q.cloud / 10, 0, 10), eps = (0.787 + 0.764 * Math.log((dew + 273.15) / 273.15)) * (1 + 0.0224 * n - 0.0035 * n ** 2 + 0.00028 * n ** 3);      // the reading of an hour is that of its end
+    wx.temp[i] = q.temp; if (wx.dew) wx.dew[i] = dew; wx.tsky[i] = eps ** 0.25 * (q.temp + 273.15) - 273.15; wx.wspd[i] = q.wspd; wx.wdir[i] = q.wdir % 360; wx.dni[i] = q.dni; wx.dhi[i] = q.dhi;
+    if (from === null) from = t; to = t < from ? t + 8760 : t;
+  });
+  return from === null ? null : { wx, from, to };
+}
+/** Is hour t of the year inside the stretch of real weather? */
+export const covers = (real, t) => !!real && [t, t + 8760].some(x => x >= real.from && x <= real.to);
+/** The house some hours from now with the openings left like this, in fixed steps: it does not depend on how long the page took. */
+export function ahead(house, state, gear, hours, dt = 300) { const h = house.clone(); for (let i = Math.round(hours * 3600 / dt); i > 0; i--) h.step(dt, state, undefined, gear); return h; }
+/** Fresh air of the rooms (m3/h) now, and the least and the most of it if the wind turns or changes a little: turn in degrees, change as a share. */
+export function airRange(house, state, wx, targets, turn = 20, change = 0.2) {
+  const h = house.clone(), at = (d, f) => { h.solveAir(state, { ...wx, dir: (wx.dir + d + 360) % 360, v: wx.v * f }); return freshAir(h, targets); };
+  const now = at(0, 1), lo = [...now], hi = [...now];
+  for (const d of [-turn, -turn / 2, 0, turn / 2, turn]) for (const f of [1 - change, 1, 1 + change]) at(d, f).forEach((q, i) => { lo[i] = Math.min(lo[i], q); hi[i] = Math.max(hi[i], q); });
+  return { now, lo, hi };
+}

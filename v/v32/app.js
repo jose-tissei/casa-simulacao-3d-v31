@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 import { OrbitControls } from './vendor/OrbitControls.js';
-import { createCompare, paintFigure, frames } from './compare.js?v=1';
+import { createCompare, paintFigure, frames } from './compare.js';
+import { createPage, cv, mix, hhmm } from './page.js';
+import { createTags } from './tags.js';
 
 const EMBED = new URLSearchParams(location.search).has('embed');      // shown inside another copy of this page, which moves the camera and the clock (compare.js)
 if (EMBED) document.body.classList.add('embed');
@@ -15,9 +17,8 @@ const [geo, hourly, stat, engineModels] = await Promise.all([
 const CUR = stat.project.currency || 'R$';
 const st = () => stat.project.season_text[LANG];                           // {sum, win}: months of the summer / winter in this hemisphere
 // ---------------------------------------------------------------- language (pt-BR default, en available) -------------------
-const hashLang = new URLSearchParams(location.hash.slice(1)).get('lang');
-let LANG = ['pt', 'en'].includes(hashLang) ? hashLang : (localStorage.getItem('lang') || 'pt');
-let bioPick = '';            // biophilia room slug from a deep link (index.html#bio=...), reused when the Biofilia tab is built
+const HASH = new URLSearchParams(location.hash.slice(1));
+let LANG = ['pt', 'en'].includes(HASH.get('lang')) ? HASH.get('lang') : (localStorage.getItem('lang') || 'pt');
 let SC = stat.scales[LANG];
 const X = (en, pt) => LANG === 'pt' ? pt : en;                          // text in the current language
 const rn = n => LANG === 'pt' ? (stat.names_pt[n] ?? n) : n;            // room name
@@ -26,29 +27,40 @@ const MONTHS_L = { en: ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 
 const monthsShort = () => MONTHS_L[LANG];
 const dateStr = iso => { const d = new Date(iso + 'T12:00:00'); return `${d.getDate()} ${MONTHS_L[LANG][d.getMonth()]}`; };
 
+// ---------------------------------------------------------------- state ------------------------------------------
+// what is on the screen: date, what the floors show, the room chosen (a zone), the camera, what to show in the scene
+const S = { doy: 172, hour: 10.5, overlay: 'sun', season: 'annual_kWh_m2', play: '', speed: 4, model: 'ifc', room: '', cam: 'aerial', shadows: true, path: true, ghost: true, names: true, dots: true, plain: false, theme: document.documentElement.dataset.theme || 'light', hint: !localStorage.getItem('seenWelcome') };
+const $ = id => document.getElementById(id);
+const FOV = 38, FOV_IN = 62;                                           // the camera outside, and inside a room
+
 // ---------------------------------------------------------------- scene -------------------------------------------
-const view = document.getElementById('view');
+const box = $('scene');
 const renderer = new THREE.WebGLRenderer({ antialias: true });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
-renderer.shadowMap.enabled = true;
-renderer.shadowMap.type = THREE.PCFSoftShadowMap;
-view.appendChild(renderer.domElement);
-const scene = new THREE.Scene();
-const camera = new THREE.PerspectiveCamera(45, 1, 0.5, 2000);
+const COARSE = matchMedia('(pointer: coarse)').matches, CALM = matchMedia('(prefers-reduced-motion: reduce)');
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, COARSE ? 1.5 : 2));          // phones: sharper than 1x but far cheaper than 3x
+renderer.shadowMap.enabled = true; renderer.shadowMap.autoUpdate = false;                // shadows are drawn again when something changes, not on every frame
+renderer.shadowMap.type = COARSE ? THREE.PCFShadowMap : THREE.PCFSoftShadowMap;
+renderer.domElement.setAttribute('aria-hidden', 'true'); box.append(renderer.domElement);
+const scene = new THREE.Scene(); scene.background = new THREE.Color();
+const camera = new THREE.PerspectiveCamera(FOV, 1, 0.3, 2000);
 const controls = new OrbitControls(camera, renderer.domElement);
 controls.enableDamping = true;
-const PROJ = stat.project, SK = Math.max(PROJ.size / 23, 0.5);        // SK = size of the building relative to the original house
+const PROJ = stat.project, SK = Math.max(PROJ.size / 23, 0.5);        // SK = size of the building relative to the first house
 const CENTER = new THREE.Vector3(PROJ.center[0], 1.0 * SK, -PROJ.center[1]);            // model (x, y) -> three (x, up, -y)
 const m2t = (x, y, z = 0) => new THREE.Vector3(x, z, -y);       // model Z-up (x west, y south) -> three Y-up
 const srgb = (r, g, b) => { const c = new THREE.Color(); c.setRGB(r, g, b, THREE.SRGBColorSpace); return c; };
+const THEMES = {
+  light: { sky: '#e4edf1', dusk: '#cfdbe1', night: '#b4c3cb', ground: '#dbe3da', street: '#c3cace', near: '#eef1ef', lot: '#b9a79c', tree: '#8fb08a', cap: '#22302d', shade: 0.95, sun: 2.5, amb: '#eaf2f6', gnd: '#c9cfc4', empty: '#d5dadd' },
+  dark: { sky: '#151e23', dusk: '#121a1f', night: '#0d1417', ground: '#1d2826', street: '#232c31', near: '#36434a', lot: '#5d4b43', tree: '#35553a', cap: '#c9d6d3', shade: 1.05, sun: 2.1, amb: '#bfd3dd', gnd: '#3b4743', empty: '#39454c' },
+}, theme = () => THEMES[S.theme] || THEMES.light;
 
 // ground, street
-const ground = new THREE.Mesh(new THREE.PlaneGeometry(400, 400), new THREE.MeshStandardMaterial({ color: srgb(0.36, 0.46, 0.32), roughness: 1 }));
+const ground = new THREE.Mesh(new THREE.PlaneGeometry(600, 600), new THREE.MeshStandardMaterial({ roughness: 1 }));
 ground.rotation.x = -Math.PI / 2; ground.position.set(CENTER.x, -0.12, CENTER.z); ground.receiveShadow = true; scene.add(ground);
 // the street runs along the side the front faces: true azimuth FRONT_AZ (project.json front_azimuth_deg; data exported before it was written: 0 = north)
 const FRONT_AZ = PROJ.has_street ? (PROJ.front_azimuth_deg ?? 0) : null;
 const azDir = az => new THREE.Vector3(-Math.sin(az * Math.PI / 180), 0, Math.cos(az * Math.PI / 180));   // horizontal unit vector toward true azimuth az (three: north +z, east -x)
-const street = new THREE.Mesh(new THREE.PlaneGeometry(400, 9).rotateX(-Math.PI / 2), new THREE.MeshStandardMaterial({ color: srgb(0.30, 0.31, 0.33), roughness: 1 }));
+const street = new THREE.Mesh(new THREE.PlaneGeometry(600, 9).rotateX(-Math.PI / 2), new THREE.MeshStandardMaterial({ roughness: 1 }));
 if (FRONT_AZ !== null) {
   const d = azDir(FRONT_AZ), pts = Object.values(geo.zones).flat();
   const reach = pts.length ? Math.max(...pts.map(p => (p[0] - CENTER.x) * d.x + (-p[1] - CENTER.z) * d.z)) : PROJ.size / 2;   // floor plan's farthest point toward the front
@@ -58,46 +70,42 @@ if (FRONT_AZ !== null) {
 }
 
 // lights
-const hemi = new THREE.HemisphereLight(0xbcd6ff, 0x6f7d5c, 0.5); scene.add(hemi);
-const sun = new THREE.DirectionalLight(0xfff1d0, 3);
+const hemi = new THREE.HemisphereLight(0xffffff, 0xcccccc, 1); scene.add(hemi);
+const sun = new THREE.DirectionalLight(0xfff4de, 2.5);
 sun.castShadow = true;
-sun.shadow.mapSize.setScalar(EMBED ? 2048 : 4096);
+sun.shadow.mapSize.setScalar(EMBED || COARSE ? 2048 : 4096);
 const sc = sun.shadow.camera; sc.left = -26 * SK; sc.right = 26 * SK; sc.top = 26 * SK; sc.bottom = -26 * SK; sc.near = 1; sc.far = 160 * SK;
 sun.shadow.bias = -0.0004; sun.shadow.normalBias = 0.03;
 sun.target.position.copy(CENTER);
 scene.add(sun, sun.target);
-const sunBall = new THREE.Mesh(new THREE.SphereGeometry(1.6, 24, 16), new THREE.MeshBasicMaterial({ color: 0xffd23f }));
+const SUN_R = 24 * SK, sunBall = new THREE.Mesh(new THREE.SphereGeometry(0.7 * SK, 24, 16), new THREE.MeshBasicMaterial({ color: '#f0a020' }));
 scene.add(sunBall);
-const sunLine = new THREE.Line(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ color: 0xffd23f, transparent: true, opacity: 0.5 }));
+const sunLine = new THREE.Line(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ color: '#e0822f', transparent: true, opacity: 0.8 }));
 scene.add(sunLine);
 
 // ---------------------------------------------------------------- house -------------------------------------------
 const house = new THREE.Group(); scene.add(house);
-const meshes = [];                  // {mesh, el, base: Float32Array, kind}
+const meshes = [];                  // {mesh, el, kind, role: 'house'|'lot'|'near'|'tree', own: colour of the element, top: triangles on the top of a wall, seen from above when the roof is see-through}
 const hideable = [];                // roofs, gables, ceilings, beams, linings
-const AROUND = new Set(PROJ.surroundings || []), MUTED = [0x8f / 255, 0x99 / 255, 0x8c / 255];      // neighbours and lot walls: greyed so that the house stands out
+const AROUND = new Set(PROJ.surroundings || []);                        // neighbours and walls of the lot
 for (const el of geo.elements) {
   const v = el.v, f = el.f, n = f.length / 3;
   const pos = new Float32Array(n * 9), col = new Float32Array(n * 9);
-  const c0 = srgb(...(AROUND.has(el.n) ? el.col.map((v, k) => 0.3 * v + 0.7 * MUTED[k]) : el.col));
-  for (let i = 0; i < n; i++) for (let k = 0; k < 3; k++) {
-    const vi = f[i * 3 + k] * 3, o = i * 9 + k * 3;
-    pos[o] = v[vi]; pos[o + 1] = v[vi + 2]; pos[o + 2] = -v[vi + 1];
-    col[o] = c0.r; col[o + 1] = c0.g; col[o + 2] = c0.b;
-  }
+  for (let i = 0; i < n; i++) for (let k = 0; k < 3; k++) { const vi = f[i * 3 + k] * 3, o = i * 9 + k * 3; pos[o] = v[vi]; pos[o + 1] = v[vi + 2]; pos[o + 2] = -v[vi + 1]; }
   const g = new THREE.BufferGeometry();
   g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
   g.setAttribute('color', new THREE.BufferAttribute(col, 3));
   g.computeVertexNormals();
-  const glass = el.c === 'IfcWindow' || el.tr > 0.2;
-  const mat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.85, metalness: 0.0, side: THREE.DoubleSide,
-                                                transparent: glass, opacity: glass ? 0.3 : 1, depthWrite: !glass });
+  const glass = el.c === 'IfcWindow' || el.tr > 0.2, wall = el.c.startsWith('IfcWall'), role = el.c === 'IfcGeographicElement' ? 'tree' : !AROUND.has(el.n) ? 'house' : wall || el.c === 'IfcRailing' ? 'lot' : 'near';
+  const mat = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.9, metalness: 0.0, side: THREE.DoubleSide,
+                                                transparent: glass, opacity: glass ? 0.38 : 1, depthWrite: !glass });
   const mesh = new THREE.Mesh(g, mat);
   mesh.castShadow = !glass; mesh.receiveShadow = true;
   const lname = el.n.toLowerCase();
   const isRoof = el.rf !== undefined ? el.rf : (lname.includes('roof') && !lname.includes('lining') || lname.includes('gable'));
   const isCeil = el.c === 'IfcCovering' || el.c === 'IfcBeam';
-  const entry = { mesh, el, base: col.slice(), kind: isRoof ? 'roof' : isCeil ? 'ceiling' : el.c };
+  const top = new Uint8Array(n); if (role === 'house' && wall && !isRoof) { let hi = -1e9; for (let i = 1; i < pos.length; i += 3) hi = Math.max(hi, pos[i]); for (let i = 0; i < n; i++) top[i] = +[1, 4, 7].every(k => pos[i * 9 + k] > hi - 0.02); }
+  const entry = { mesh, el, kind: isRoof ? 'roof' : isCeil ? 'ceiling' : el.c, role, own: srgb(...el.col), top };
   if (isRoof || isCeil) hideable.push(entry);
   meshes.push(entry); house.add(mesh);
 }
@@ -204,134 +212,74 @@ const { lat: LAT, lon: LON, tz: TZ } = stat.site;
 const sunVec = (elev, az) => { const e = elev * Math.PI / 180, a = az * Math.PI / 180;
   return new THREE.Vector3(-Math.sin(a) * Math.cos(e), Math.sin(e), Math.cos(a) * Math.cos(e)); };
 
-// colour ramps
-function ramp(stops, t) {
-  t = clamp(t, 0, 1) * (stops.length - 1); const i = Math.min(Math.floor(t), stops.length - 2), f = t - i;
-  return stops[i].map((c, k) => lerp(c, stops[i + 1][k], f));
-}
-const VIRIDIS = [[68, 1, 84], [59, 82, 139], [33, 144, 141], [93, 201, 99], [253, 231, 37]];
-const SUNRAMP = [[120, 130, 145], [250, 214, 80], [255, 150, 30]];
-const COMFRAMP = [[215, 48, 39], [254, 224, 139], [26, 152, 80]];
-const ENERGY = [[49, 54, 149], [116, 173, 209], [254, 224, 144], [244, 109, 67], [165, 0, 38]];
-const css = c => `rgb(${c.map(Math.round).join(',')})`;
-const toLinear = c => srgb(c[0] / 255, c[1] / 255, c[2] / 255);
-
-// ---------------------------------------------------------------- sun path ----------------------------------------
+// ---------------------------------------------------------------- sun path and points of the compass --------------
+const tags = createTags(box, { project: toScreen, onPick: zn => page.pick(zn), avoid: () => [...document.querySelectorAll('#nr .nrt, #cams, #ibs, #sc .hint, .vtag')].filter(e => e.offsetWidth).map(e => e.getBoundingClientRect()) });
 const pathGroup = new THREE.Group(); scene.add(pathGroup);
-for (const [d, colr] of [[355, 0xff8a3d], [80, 0x6fcf97], [172, 0x56ccf2]]) {
-  const pts = [];
-  for (let h = 0; h <= 24; h += 0.25) { const s = solar(d, h, LAT, LON, TZ); if (s.elev > 0) pts.push(CENTER.clone().add(sunVec(s.elev, s.az).multiplyScalar(48 * SK))); }
-  pathGroup.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), new THREE.LineBasicMaterial({ color: colr })));
+const sunMarks = [];
+for (const [d, tone, d2] of [[355, 'hot'], [80, 'mid', 264], [172, 'cold']]) {
+  const pts = [], k = d === 80 ? 'mid' : (d === 355) === stat.site.south ? 'hot' : 'cold';
+  for (let h = 0; h <= 24; h += 0.25) { const s = solar(d, h, LAT, LON, TZ); if (s.elev > 0) pts.push(CENTER.clone().add(sunVec(s.elev, s.az).multiplyScalar(SUN_R))); }
+  const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), new THREE.LineBasicMaterial()); line.userData.k = { hot: '--yhot', mid: '--good', cold: '--ycold' }[k]; pathGroup.add(line);
+  if (pts.length) sunMarks.push({ m: tags.mark('', pts[Math.floor(pts.length * 0.32)], 'sol'), text: () => d2 ? X(`${hhd(d)} and ${hhd(d2)}`, `${hhd(d)} e ${hhd(d2)}`) : hhd(d) });
 }
-function textSprite(text, size = 1, color = '#ffffff', bg = null) {
-  const cv = document.createElement('canvas'); cv.width = 512; cv.height = 128;
-  const ctx = cv.getContext('2d');
-  const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(cv), depthTest: false, transparent: true }));
-  sp.userData = { cv, ctx, size, color, bg };
-  setSprite(sp, text);
-  return sp;
-}
-function setSprite(sp, text, color) {
-  const { cv, ctx, size, bg } = sp.userData; color = color || sp.userData.color;
-  ctx.clearRect(0, 0, cv.width, cv.height);
-  const lines = String(text).split('\n');
-  let fs = 44; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-  ctx.font = `bold ${fs}px Segoe UI, Arial`;
-  while (fs > 16 && Math.max(...lines.map(l => ctx.measureText(l).width)) > cv.width - 44) { fs -= 2; ctx.font = `bold ${fs}px Segoe UI, Arial`; }   // long names shrink to fit
-  const w = Math.max(...lines.map(l => ctx.measureText(l).width)) + 28, h = lines.length * 52 + 14;
-  if (bg) { ctx.fillStyle = bg; ctx.beginPath(); ctx.roundRect((cv.width - w) / 2, (cv.height - h) / 2, w, h, 16); ctx.fill(); }
-  ctx.fillStyle = color; lines.forEach((l, i) => ctx.fillText(l, cv.width / 2, cv.height / 2 + (i - (lines.length - 1) / 2) * 52));
-  sp.material.map.needsUpdate = true; sp.scale.set(4 * size, size, 1); sp.renderOrder = 20; sp.userData.fs = fs; sp.userData.box = [w, h];
-}
-// Labels are drawn at a readable size on the screen whatever the distance, and one that would cover another more important one fades out
-const LP = new THREE.Vector3();
-function layoutLabels() {
-  camera.updateMatrixWorld(); const H = innerHeight, k = (camera.view?.enabled ? camera.view.fullHeight : H) / (2 * Math.tan(camera.fov * Math.PI / 360)), boxes = [], order = [];
-  if (live) for (const sp of live.labels()) order.push([sp, 12, 14]);
-  for (const zn of zoneOrder) order.push([zoneMeshes[zn].sprite, 12, 16]);
-  if (pathGroup.visible) for (const sp of compassSprites) order.push([sp, 12, 15]);
-  order.push([sunLabel, 12, 15]);
-  for (const [sp, lo, hi] of order) {
-    if (!sp.visible) continue;
-    const u = sp.userData; sp.getWorldPosition(LP); const z = -LP.applyMatrix4(camera.matrixWorldInverse).z; if (z < 0.2) continue;
-    const px = clamp(u.fs / 128 * u.size * k / z, lo, hi), world = px * 128 / u.fs * z / k; sp.scale.set(4 * world, world, 1);      // px: height of the letters on the screen
-    LP.applyMatrix4(camera.projectionMatrix); const f = px / u.fs, w = u.box[0] * f / 2, h = u.box[1] * f / 2, x = (LP.x + 1) / 2 * innerWidth, y = (1 - LP.y) / 2 * H;
-    const free = !boxes.some(b => Math.abs(b[0] - x) < b[2] + w && Math.abs(b[1] - y) < b[3] + h); sp.material.opacity = free ? 1 : 0; if (free) boxes.push([x, y, w, h]);
-  }
-}
-const compassSprites = [];
-// [text, true azimuth]: the four cardinal points; with a front (FRONT_AZ) the street / back / left / right sides are added to the cardinal point
-// they face (within 10°), and a front or back that faces no cardinal point gets its own label (same list length in both languages)
+function hhd(d) { const t = dateOf(d); return LANG === 'pt' ? t.toLowerCase() : t; }
+// [text, true azimuth]: the four cardinal points; with a front (FRONT_AZ) "street" and "back" are added to the cardinal point they face (the nearest one)
 const compassText = () => {
-  const card = [['N', 'N', 0, 'north', 'norte'], ['S', 'S', 180, 'south', 'sul'], ['E', 'L', 90, 'east', 'leste'], ['W', 'O', 270, 'west', 'oeste']];
-  if (FRONT_AZ === null) return card.map(([en, pt, az, wen, wpt]) => [X(`${en}  (${wen})`, `${pt}  (${wpt})`), az]);
-  const near = (a, b) => Math.abs(((a - b) % 360 + 540) % 360 - 180) < 10;
-  const sides = [[0, X('street, front', 'rua, frente'), X('Front (street)', 'Frente (rua)')], [180, X('back', 'fundos'), X('Back', 'Fundos')],
-                 [90, X('left side', 'lado esquerdo')], [270, X('right side', 'lado direito')]].map(([da, t, alone]) => [(FRONT_AZ + da) % 360, t, alone]);
-  const out = card.map(([en, pt, az]) => { const s = sides.find(([sa]) => near(sa, az)); return [X(en, pt) + (s ? `  (${s[1]})` : ''), az]; });
-  for (const [sa, , alone] of sides.slice(0, 2)) if (!card.some(c => near(sa, c[2]))) out.push([alone, sa]);
-  return out;
+  const near = (a, b) => Math.abs(((a - b) % 360 + 540) % 360 - 180) < 45;
+  return [['N', 'N', 0], ['S', 'S', 180], ['E', 'L', 90], ['W', 'O', 270]].map(([en, pt, az]) => [X(en, pt) + (FRONT_AZ === null ? '' : near(FRONT_AZ, az) ? X(', street', ', rua') : near(FRONT_AZ + 180, az) ? X(', back', ', fundos') : ''), az]);
 };
-for (const [tx, az] of compassText()) {
-  const d = azDir(az), sp = textSprite(tx, 2.2, '#ffe9a8', 'rgba(10,15,25,.55)'); sp.position.set(CENTER.x + d.x * 40 * SK, 0.5, CENTER.z + d.z * 40 * SK); pathGroup.add(sp); compassSprites.push(sp);
-}
-const sunLabel = textSprite('', 2.2, '#ffd23f', 'rgba(10,15,25,.55)'); scene.add(sunLabel);
+const compassMarks = compassText().map(([t, az]) => tags.mark(t, CENTER.clone().addScaledVector(azDir(az), 19 * SK).setY(0.3), 'pt'));
 
-// ---------------------------------------------------------------- room overlays -----------------------------------
-const zoneNames = Object.keys(geo.zones);
-const zoneMeshes = {};
-const labelGroup = new THREE.Group(); scene.add(labelGroup);
+// ---------------------------------------------------------------- floors of the rooms -----------------------------
+const zoneNames = Object.keys(geo.zones), roomOf = zn => stat.zone_to_room[zn], indoors = zn => hourly.rooms[roomOf(zn)] !== undefined;
+const zoneMeshes = {};              // {mesh: the floor, tag: its name, line: what marks the chosen room, area}
 for (const zn of zoneNames) {
-  const pts = geo.zones[zn].map(p => new THREE.Vector2(p[0], p[1]));
+  const poly = geo.zones[zn], pts = poly.map(p => new THREE.Vector2(p[0], p[1])), z0 = geo.zones_z0 ? geo.zones_z0[zn] : 0, out = !indoors(zn);
   const g = new THREE.ShapeGeometry(new THREE.Shape(pts)); g.rotateX(-Math.PI / 2);
-  const m = new THREE.Mesh(g, new THREE.MeshBasicMaterial({ color: 0x888888, transparent: true, opacity: 0.62, depthWrite: false, side: THREE.DoubleSide }));
-  const z0 = geo.zones_z0 ? geo.zones_z0[zn] : 0;
-  m.position.y = z0 + 0.06; m.renderOrder = 5; scene.add(m);
-  const xs = pts.map(p => p.x), ys = pts.map(p => p.y);
-  const cx = (Math.min(...xs) + Math.max(...xs)) / 2, cy = (Math.min(...ys) + Math.max(...ys)) / 2;
-  const sp = textSprite(rn(zn), 1.25, '#ffffff', 'rgba(10,15,25,.72)'); sp.position.set(cx, z0 + 0.9, -cy); labelGroup.add(sp);
-  zoneMeshes[zn] = { mesh: m, sprite: sp, area: Math.abs(THREE.ShapeUtils.area(pts)) };
+  const m = new THREE.Mesh(g, new THREE.MeshBasicMaterial({ transparent: true, opacity: 0.7, depthWrite: false, side: THREE.DoubleSide }));
+  m.position.y = z0 + 0.06; m.renderOrder = 5; m.userData.zone = zn; scene.add(m);
+  const xs = pts.map(p => p.x), ys = pts.map(p => p.y), at = m2t((Math.min(...xs) + Math.max(...xs)) / 2, (Math.min(...ys) + Math.max(...ys)) / 2, z0 + 0.5), area = Math.abs(THREE.ShapeUtils.area(pts));
+  const c = [0, 1].map(k => poly.reduce((s, p) => s + p[k], 0) / poly.length), ring = poly.map(p => { const v = [p[0] - c[0], p[1] - c[1]], l = Math.hypot(...v) || 1, d = out ? 0 : 0.14; return m2t(p[0] + v[0] / l * d, p[1] + v[1] / l * d, z0 + (out ? 0.12 : 2.78)); }), line = new THREE.Group();
+  ring.forEach((a, i) => { const b = ring[(i + 1) % ring.length], d = b.clone().sub(a), q = new THREE.Mesh(new THREE.BoxGeometry(d.length() + 0.16, 0.06, 0.16), new THREE.MeshBasicMaterial({ depthTest: false })); q.position.copy(a).addScaledVector(d, 0.5); q.rotation.y = Math.atan2(-d.z, d.x); q.renderOrder = 12; line.add(q); });
+  line.visible = false; scene.add(line);
+  zoneMeshes[zn] = { mesh: m, line, area, tag: tags.room(zn, at, (out ? 0 : 1000) + area) };      // whose name stays when two do not fit: rooms before porches, large before small
 }
-const zoneOrder = [...zoneNames].sort((a, b) => (hourly.rooms[stat.zone_to_room[b]] ? 1000 : 0) + zoneMeshes[b].area - (hourly.rooms[stat.zone_to_room[a]] ? 1000 : 0) - zoneMeshes[a].area);      // whose name stays when two overlap: rooms before porches, large before small
+/** Colour (null: the floor as it is), number and word of a room: the only way the floors are painted. */
+function paintRoom(zn, color, text = '', word = '') {
+  const z = zoneMeshes[zn], m = z.mesh.material; z.mesh.visible = !!color && S.model === 'ifc' && !inRoom(); if (color) { m.color.set(color); m.opacity = S.overlay === 'sun' ? 0.55 : 0.82; }
+  tags.write(z.tag, rn(zn), text, word);
+}
 
-// ---------------------------------------------------------------- state / ui --------------------------------------
-const S = { doy: 172, hour: 10.5, overlay: 'sun', season: 'annual_kWh_m2', playing: null, model: 'ifc' };
-const $ = id => document.getElementById(id);
-const roomOf = zn => stat.zone_to_room[zn];
+// ---------------------------------------------------------------- what is drawn -----------------------------------
+const views = () => (stat.bio_views || []).filter(v => v.view), inRoom = () => views().some(v => v.slug === S.cam);
 const comfortRow = room => stat.comfort.find(r => r.room === room);
-
+const facadeOf = n => stat.facade.find(r => r.name === n)[S.season], energy = () => stat.facade.map(r => r[S.season]);
 function facadeValue(az) {      // energy for a wall facing true azimuth az, interpolated between N, E, S, W
-  const f = n => stat.facade.find(r => r.name === n)[S.season];
-  const vals = [f('North wall'), f('East wall'), f('South wall'), f('West wall')];
+  const vals = ['North wall', 'East wall', 'South wall', 'West wall'].map(facadeOf);
   const t = ((az % 360) + 360) % 360 / 90, i = Math.floor(t) % 4, fr = t - Math.floor(t);
   return lerp(vals[i], vals[(i + 1) % 4], fr);
 }
-function energyRange() {
-  const names = ['North wall', 'East wall', 'South wall', 'West wall', 'Roof (horizontal)'];
-  const v = names.map(n => stat.facade.find(r => r.name === n)[S.season]); return [Math.min(...v), Math.max(...v)];
-}
 
-function applyWallColours() {
-  const [lo, hi] = energyRange(); const roof = stat.facade.find(r => r.name === 'Roof (horizontal)')[S.season];
+let painted = '';
+function paintHouse() {
+  const wallMode = S.overlay === 'wall', see = S.ghost && !inRoom(), key = [S.theme, wallMode && S.season, see].join(); if (key === painted) return; painted = key;
+  const T = theme(), v = energy(), lo = Math.min(...v), hi = Math.max(...v), a = cv('--lo'), b = cv('--hi'), cap = new THREE.Color(T.cap), dull = new THREE.Color(T.near), c = new THREE.Color(), shades = new Map();
+  const shade = o => { if (!shades.has(o)) shades.set(o, new THREE.Color(mix(a, b, ((o === 1000 ? facadeOf('Roof (horizontal)') : facadeValue(o)) - lo) / (hi - lo || 1)))); return shades.get(o); };
   for (const e of meshes) {
-    const colAttr = e.mesh.geometry.getAttribute('color'), arr = colAttr.array, o = e.el.o;
+    const attr = e.mesh.geometry.getAttribute('color'), arr = attr.array, o = e.el.o, base = e.role === 'house' ? e.own : new THREE.Color(T[e.role]);
     for (let i = 0; i < arr.length / 9; i++) {
-      let r, g, b;
-      if (S.overlay === 'wall') {
-        if (o && o[i] >= 0) { const val = o[i] === 1000 ? roof : facadeValue(o[i]); const c = toLinear(ramp(ENERGY, (val - lo) / (hi - lo))); r = c.r; g = c.g; b = c.b; }
-        else { r = e.base[i * 9] * 0.45; g = e.base[i * 9 + 1] * 0.45; b = e.base[i * 9 + 2] * 0.45; }
-      } else { r = e.base[i * 9]; g = e.base[i * 9 + 1]; b = e.base[i * 9 + 2]; }
-      for (let k = 0; k < 3; k++) { arr[i * 9 + k * 3] = r; arr[i * 9 + k * 3 + 1] = g; arr[i * 9 + k * 3 + 2] = b; }
+      c.copy(base); if (e.top[i] && see && !wallMode) c.copy(cap);
+      if (wallMode && e.role === 'house') { if (o && o[i] >= 0) c.copy(shade(o[i])); else c.lerp(dull, 0.6); }
+      for (let k = 0; k < 3; k++) { arr[i * 9 + k * 3] = c.r; arr[i * 9 + k * 3 + 1] = c.g; arr[i * 9 + k * 3 + 2] = c.b; }
     }
-    colAttr.needsUpdate = true;
+    attr.needsUpdate = true;
   }
 }
 
 function setGhost() {
-  const ghost = $('ghost').checked;
+  const ghost = S.ghost && !inRoom();
   for (const e of hideable) {
-    const solidRoof = S.overlay === 'wall' && e.kind === 'roof';          // in wall-energy mode the roof must be visible
-    const g = ghost && !solidRoof, m = e.mesh.material;
+    const g = ghost && !(S.overlay === 'wall' && e.kind === 'roof'), m = e.mesh.material;          // in wall-energy mode the roof must be visible
     m.transparent = g; m.opacity = g ? 0.0 : 1.0; m.depthWrite = !g;
   }
   for (const e of epHideable) {
@@ -341,16 +289,12 @@ function setGhost() {
     m.depthWrite = !m.transparent;
     if (e.edges) e.edges.material.opacity = ghost ? 0.14 : (e.baseOp < 0.99 ? 0.45 : 0.62);
   }
-  for (const e of radHideable) {
-    e.mesh.visible = !ghost;
-  }
-
+  for (const e of radHideable) e.mesh.visible = !ghost;
 }
 
-function updateModelKey() {
-  const box = $('modelKey');
-  if (!box) return;
-  if (!engineModels || S.model === 'ifc') { box.classList.add('hide'); box.innerHTML = ''; return; }
+/** What the colours of an engine's model mean, for the window "Show". */
+function modelKey() {
+  if (!engineModels || S.model === 'ifc') return '';
   const sw = (col, lab, dot = false) => `<span class="mitem"><span class="sw${dot ? ' dot' : ''}" style="background:${col}"></span>${lab}</span>`;
   let items = [], info = '', note = '';
   if (S.model === 'ep' && engineModels.ep) {
@@ -398,117 +342,47 @@ function updateModelKey() {
       `${nf(st.envelope_tris)} triângulos do invólucro${st.surr_tris ? ` + ${nf(st.surr_tris)} do entorno` : ''}`,
     );
   }
-  box.innerHTML = `<div class="mrow">${items.map(it => sw(it[0], it[1], !!it[2])).join('')}</div>`
-    + `<div class="mstat">${info}</div>`
-    + (note ? `<div class="warn" style="margin-top:4px">${note}</div>` : '');
-  box.classList.remove('hide');
+  return `<div class="mrow">${items.map(it => sw(it[0], it[1], !!it[2])).join('')}</div><div class="mstat">${info}</div>${note ? `<div class="warn">${note}</div>` : ''}`;
 }
 
 function setModel(m) {
-  const next = (m === 'ifc' || engineGroups[m]) ? m : 'ifc';
-  S.model = next;
-  house.visible = next === 'ifc';
-  for (const [k, grp] of Object.entries(engineGroups)) grp.visible = k === next;
-  const r = document.querySelector(`input[name=mdl][value="${next}"]`);
-  if (r) r.checked = true;
-  document.querySelectorAll('[data-set-model]').forEach(b => b.classList.toggle('on', b.dataset.setModel === next));
-  if (next !== 'ifc') $('modelSection').open = true;
-  updateModelKey();
+  S.model = m === 'ifc' || engineGroups[m] ? m : 'ifc';
+  house.visible = S.model === 'ifc';
+  for (const [k, grp] of Object.entries(engineGroups)) grp.visible = k === S.model;
+  document.querySelectorAll('[data-set-model]').forEach(b => b.classList.toggle('on', b.dataset.setModel === S.model));
   refresh();
 }
 
 function updateSun() {
-  const s = solar(S.doy, S.hour, LAT, LON, TZ), up = s.elev > 0;
-  const v = sunVec(Math.max(s.elev, 0.5), s.az);
-  sun.position.copy(CENTER).add(v.clone().multiplyScalar(80 * SK));
-  sun.intensity = up ? 3.0 * clamp(Math.sin(s.elev * Math.PI / 180) * 2 + 0.1, 0, 1) : 0;
-  hemi.intensity = 0.18 + 0.85 * clamp(s.elev / 25, 0, 1) + (s.elev > -6 ? 0.05 : 0);
-  sun.color.set(s.elev < 12 ? 0xffc27a : 0xfff1d0);
-  sun.castShadow = $('shadows').checked && up;
-  scene.background = new THREE.Color().setRGB(...ramp([[8, 12, 30], [60, 80, 130], [150, 190, 235]], clamp((s.elev + 8) / 40, 0, 1)).map(x => x / 255), THREE.SRGBColorSpace);
-  const pos = CENTER.clone().add(sunVec(Math.max(s.elev, -5), s.az).multiplyScalar(48 * SK));
-  sunBall.position.copy(pos); sunBall.visible = up; sunLabel.position.copy(pos).add(new THREE.Vector3(0, 3.5, 0)); sunLabel.visible = up;
-  setSprite(sunLabel, X(`${fmtHour(S.hour)}  ${Math.round(s.elev)}° high`, `${fmtHour(S.hour)}  ${Math.round(s.elev)}° de altura`));
-  sunLine.geometry.setFromPoints([pos, CENTER]); sunLine.visible = up;
-  return s;
+  const s = solar(Math.floor(S.doy), S.hour, LAT, LON, TZ), up = s.elev > 0, T = theme(), day = clamp((s.elev + 4) / 22, 0, 1), inside = inRoom();
+  scene.background.set(T.night).lerp(new THREE.Color(T.dusk), clamp((s.elev + 8) / 12, 0, 1)).lerp(new THREE.Color(T.sky), day);
+  ground.material.color.set(T.ground); street.material.color.set(T.street); hemi.color.set(T.amb); hemi.groundColor.set(T.gnd); hemi.intensity = T.shade * (1.15 + 1.1 * day);
+  sun.position.copy(CENTER).add(sunVec(Math.max(s.elev, 0.5), s.az).multiplyScalar(80 * SK));
+  sun.intensity = up ? T.sun * clamp(Math.sin(s.elev * Math.PI / 180) * 2 + 0.15, 0, 1) : 0;
+  sun.color.set(s.elev < 12 ? '#ffd9a6' : '#fff4de');
+  sun.castShadow = S.shadows && up; renderer.shadowMap.needsUpdate = true;
+  const pos = CENTER.clone().add(sunVec(s.elev, s.az).multiplyScalar(SUN_R));
+  sunBall.position.copy(pos); sunLine.geometry.setFromPoints([pos, CENTER]); sunBall.visible = sunLine.visible = up && S.path && !inside;
+  pathGroup.visible = S.path && !inside; for (const l of pathGroup.children) l.material.color.set(cv(l.userData.k)); for (const m of [...sunMarks.map(q => q.m), ...compassMarks]) m.visible = pathGroup.visible;
 }
 
-function updateOverlay(h, band) {
-  if (EMBED && figShown && !live?.on) { paintFigure(paintCtx, figShown, $('labels').checked); return; }
+/** The floors and the names over them. */
+function updateOverlay(h) {
+  for (const z of Object.values(zoneMeshes)) z.line.visible = false;
+  const sel = zoneMeshes[S.room]; if (sel && !inRoom()) { sel.line.visible = true; for (const q of sel.line.children) q.material.color.set(cv('--acc')); }
+  if (EMBED && figShown && !live?.on) { paintFigure(paintCtx, figShown); return; }
   if (cmp?.paint(h)) return;
-  const mode = S.overlay, show = mode !== 'none' && mode !== 'wall', labels = $('labels').checked;
-  let legendTitle = '';
-  for (const zn of zoneNames) {
-    const z = zoneMeshes[zn]; z.mesh.visible = show && S.model === 'ifc'; z.sprite.visible = labels && (show || mode === 'wall' || mode === 'none');
-    const zl = rn(zn); let text = zl, c = null;
-    const room = roomOf(zn), isIndoorRoom = hourly.rooms[room] !== undefined;
-    if (mode === 'sun') { const v = hourly.zones[zn].sun[h]; c = ramp(SUNRAMP, v / 100); text = X(`${zl}\n${v}% in sun`, `${zl}\n${v}% em sol`); }
-    else if (mode === 'lux') { const v = hourly.zones[zn].lux[h]; c = ramp(VIRIDIS, (Math.log10(Math.max(v, 1)) - 0.8) / 3.7); text = `${zl}\n${nf(v)} lux`; }
-    else if (mode === 'temp') {
-      const T = isIndoorRoom ? hourly.rooms[room][h] : hourly.temp[h];
-      const lo = hourly.lo80[h], hi = hourly.hi80[h];
-      c = T > hi ? ramp([[255, 200, 80], [215, 48, 39]], (T - hi) / 6) : T < lo ? ramp([[120, 200, 255], [40, 80, 200]], (lo - T) / 6) : [90, 190, 110];
-      text = `${zl}\n${nf(T, 1)}°C ${isIndoorRoom ? '' : X('(outdoors)', '(ao ar livre)')}${T > hi ? X(' hot', ' quente') : T < lo ? X(' cold', ' frio') : ' ok'}`;
-    } else if (mode === 'cool') {
-      const row = stat.cooling.find(r => r.room === room);
-      if (row && row.schedule !== 'not cooled') { const r = rateOf('cooling_kwh_m2', row.kWh_per_m2_year); c = hexRgb(r.color);
-        text = `${zl}\n${CUR} ${nf(row.cost_BRL_year)}/${X('yr', 'ano')} · ${r.label}`; } else { c = [150, 150, 150]; text = `${zl}\n${X('(not air-conditioned)', '(sem ar-condicionado)')}`; }
-    } else if (mode === 'comfort') {
-      const row = comfortRow(room);
-      if (row) { const r = rateOf('comfort_pct', row['comfort80_%']); c = hexRgb(r.color); text = `${zl}\n${nf(row['comfort80_%'])}% ${X('of the year', 'do ano')}: ${r.label}`; } else { c = [150, 150, 150]; text = `${zl}\n${X('(outdoor)', '(ao ar livre)')}`; }
-    }
-    if (c) z.mesh.material.color.copy(toLinear(c));
-    if (labels && !live?.on) setSprite(z.sprite, text);
-  }
-  const bands = (key, unit) => { const bs = SC.scales[key].bands; setLegend(legendTitle, bs.map(b => hexRgb(SC.levels[b.level].color)), bs.map(b => `<b>${b.label}</b><br>${b.lo === null ? '&lt;' + nf(b.hi) : b.hi === null ? '≥' + nf(b.lo) : nf(b.lo) + '–' + nf(b.hi)}${unit}`), { hard: true }); };
-  if (mode === 'sun') setLegend(X('Share of each room floor in DIRECT sun right now', 'Parcela do piso de cada ambiente em sol DIRETO agora'), SUNRAMP, ['0%', '50%', '100%']);
-  else if (mode === 'lux') setLegend(X('Natural light at table height now, average of the room (lux)', 'Luz natural na altura da mesa agora, média do ambiente (lux)'), VIRIDIS, ['6', '50', '350', '2.500', '20.000'].map(t => LANG === 'pt' ? t : t.replace('.', ',')), { note: X('At home: about 150 lux for general light, 300–500 for reading', 'Em casa: cerca de 150 lux de luz geral, 300–500 para leitura') });
-  else if (mode === 'temp') setLegend(X('What each room feels like now, against the comfort band', 'Sensação em cada ambiente agora, em relação à faixa de conforto'), [[40, 80, 200], [120, 200, 255], [90, 190, 110], [255, 200, 80], [215, 48, 39]], [X('cold', 'frio'), `${nf(hourly.lo80[h])}°`, X('comfortable', 'confortável'), `${nf(hourly.hi80[h])}°`, X('hot', 'quente')]);
-  else if (mode === 'cool') { legendTitle = X(`Air conditioning in summer: ${CUR} per year on each room, colour = kWh/m²`, `Ar-condicionado no verão: ${CUR} por ano em cada ambiente, cor = kWh/m²`); bands('cooling_kwh_m2', ''); }
-  else if (mode === 'comfort') { legendTitle = X('Share of the year each room is comfortable', 'Parcela do ano em que cada ambiente fica confortável'); bands('comfort_pct', '%'); }
-  else if (mode === 'wall') { const [lo, hi] = energyRange(); setLegend(X('Sunshine energy that hits each wall / the roof, ', 'Energia solar que bate em cada parede / na cobertura, ') + ({ annual_kWh_m2: X('whole year', 'ano todo'), summer_kWh_m2: X(`summer (${st().sum})`, `verão (${st().sum})`), winter_kWh_m2: X(`winter (${st().win})`, `inverno (${st().win})`) })[S.season], ENERGY, [`${nf(lo)} kWh/m²`, `${nf(hi)} kWh/m²`]); }
-  $('legend').style.display = mode === 'none' ? 'none' : 'block';
-}
-/** Title, colours (rgb lists) and labels spread under the colour bar; hard = one block of colour per label instead of a gradient. */
-function setLegend(title, colours, labels, { hard = false, note = '' } = {}) {
-  const n = colours.length; $('legend').style.display = 'block'; $('legendTitle').textContent = title;
-  $('bar').style.background = `linear-gradient(90deg, ${colours.map((c, i) => hard ? `${css(c)} ${100 * i / n}% ${100 * (i + 1) / n}%` : css(c)).join(',')})`;
-  $('legendScale').className = `small mut${hard ? ' hard' : ''}`; $('legendScale').innerHTML = labels.map(t => `<span>${t}</span>`).join(''); $('legendNote').textContent = note;
-}
-
-function updateInfo(s, h) {
-  $('dateLabel').textContent = `${dateOf(S.doy)}   ${fmtHour(S.hour)}`;
-  $('sunInfo').textContent = s.elev > 0 ? X(`${Math.round(s.elev)}° high, from ${compassOf(s.az)}`, `${Math.round(s.elev)}° de altura, vindo de ${compassOf(s.az)}`) : X('below the horizon', 'abaixo do horizonte');
-  const wd = hourly.wdir[h], ws = hourly.wspd[h];
-  $('windInfo').textContent = `${compassOf(wd)} ${nf(ws, 1)} m/s`;
-  $('windarrow').style.transform = `rotate(${wd + 180}deg)`;       // arrow shows where the air is going
-  $('outT').textContent = `${nf(hourly.temp[h], 1)}°C`;
-  $('band').textContent = `${nf(hourly.lo80[h])}–${nf(hourly.hi80[h])}°C`;
-  $('ghi').textContent = `${hourly.ghi[h]} W/m²`;
-  let html = `<tr><th>${X('Room', 'Ambiente')}</th><th>${X('Sun on floor', 'Sol no piso')}</th><th>${X('Light (lux)', 'Luz (lux)')}</th><th>${X('Feels', 'Sensação')}</th></tr>`;
-  for (const zn of zoneNames) {
-    const room = roomOf(zn), indoor = hourly.rooms[room] !== undefined;
-    let tcell = `<span class="chip na">${X('outdoor', 'ao ar livre')}</span>`;
-    if (indoor) { const T = hourly.rooms[room][h], lo = hourly.lo80[h], hi = hourly.hi80[h];
-      tcell = `${nf(T, 1)}° <span class="chip ${T > hi ? 'hot' : T < lo ? 'cold' : 'ok'}">${T > hi ? X('hot', 'quente') : T < lo ? X('cold', 'frio') : 'ok'}</span>`; }
-    const lux = hourly.zones[zn].lux[h], goal = SC.lux_recs[kindOf(zn)].general[1];
-    const lchip = s.elev <= 0 || kindOf(zn) === 'outdoor' ? '' : lux >= goal ? ` <span class="chip" style="background:${SC.levels[4].color}" title="${X(`Daylight alone gives the recommended general light (${goal} lux)`, `Só a luz natural já dá a luz geral recomendada (${goal} lux)`)}">${X('no lamp', 'sem lâmpada')}</span>`
-      : lux >= goal / 2 ? ` <span class="chip" style="background:${SC.levels[2].color}" title="${X(`About half of the recommended ${goal} lux: a lamp helps`, `Cerca de metade dos ${goal} lux recomendados: uma lâmpada ajuda`)}">${X('dim', 'fraca')}</span>`
-      : ` <span class="chip" style="background:${SC.levels[1].color}" title="${X(`Far below the recommended ${goal} lux: switch a lamp on`, `Muito abaixo dos ${goal} lux recomendados: acenda uma lâmpada`)}">${X('lamp', 'acenda')}</span>`;
-    html += `<tr><td>${rn(zn)}</td><td>${hourly.zones[zn].sun[h]}%</td><td>${nf(lux)}${lchip}</td><td>${tcell}</td></tr>`;
-  }
-  $('roomTable').innerHTML = html;
-  $('note').textContent = s.elev <= 0 ? X('Night: no sun. Lux values are only the simulated daylight.', 'Noite: sem sol. Os valores de lux são só a luz natural simulada.') : '';
+  const empty = ['temp', 'comfort', 'cool'].includes(S.overlay) ? theme().empty : null;
+  for (const zn of zoneNames) { const v = live?.on ? live.labelOf(zn) : page.valueOf(zn); paintRoom(zn, v.color || empty, v.text, v.word); }
 }
 
 let cmp = null, figShown = null;              // comparison with another version (compare.js); in the frame: the figure to colour the floors with
-const paintCtx = { S, zoneNames, zoneMeshes, roomOf, toLinear, ramp, setSprite, X, nf, rn, CUR };
-let live = null;              // live air mode (live.js), loaded when its button is pressed for the first time
+const paintCtx = { S, zoneNames, roomOf, paint: paintRoom, X, nf, rn, CUR, empty: () => theme().empty };
+let live = null;              // the air (live.js), loaded in the background or when its question is asked
+let dirty = true;             // something changed: draw again
 function refresh() {
   const h = clamp((Math.floor(S.doy) - 1) * 24 + Math.floor(S.hour), 0, 8759);
-  const s = updateSun(); updateOverlay(h); updateInfo(s, h); applyWallColours(); setGhost();
-  $('doy').value = S.doy; $('hour').value = S.hour;
-  live?.afterRefresh();
+  page.render(); updateSun(); updateOverlay(h); paintHouse(); setGhost(); live?.afterRefresh(); dirty = true;
 }
 
 // ---------------------------------------------------------------- ratings (scales come from tools/ratings.py, one set per language) -------
@@ -517,29 +391,28 @@ const isNum = v => v !== null && v !== undefined && !Number.isNaN(v);
 const HOVER = matchMedia('(hover: hover)').matches;               // a finger cannot hover: texts about it only where there is a mouse
 const COLD = !!stat.project.cold_climate;
 const HEAT = (stat.cooling_assumptions.heating || {}).enabled;
+const lev = i => `var(--l${i + 1})`;                                // colours of the levels 0 (bad) to 4 (excellent) in the theme
 function rateOf(key, v) {
-  if (key === 'comfort_pct' && COLD) return { level: null, label: 'n/a', meaning: '', color: SC.neutral };
-  if (!isNum(v)) return { level: null, label: 'n/a', meaning: '', color: SC.neutral };
+  if (key === 'comfort_pct' && COLD) return { level: null, label: 'n/a', meaning: '', color: 'var(--yout)' };
+  if (!isNum(v)) return { level: null, label: 'n/a', meaning: '', color: 'var(--yout)' };
   for (const b of SC.scales[key].bands)
-    if ((b.lo === null || v >= b.lo) && (b.hi === null || v < b.hi)) return { ...b, color: SC.levels[b.level].color };
-  return { level: null, label: 'n/a', meaning: '', color: SC.neutral };
+    if ((b.lo === null || v >= b.lo) && (b.hi === null || v < b.hi)) return { ...b, color: lev(b.level) };
+  return { level: null, label: 'n/a', meaning: '', color: 'var(--yout)' };
 }
 const lvl5 = r => r.level === null ? '' : ` ${r.level + 1}/5`;
 const chip = (key, v, text) => { const r = rateOf(key, v); return `<span class="chip" style="background:${r.color}" title="${esc(r.meaning)}">${text ?? r.label + lvl5(r)}</span>`; };
-const overall = levels => { const v = levels.filter(x => x !== null && x !== undefined); if (!v.length) return { score: null, label: 'n/a', color: SC.neutral };
-  const m = v.reduce((a, b) => a + b, 0) / v.length, l = Math.round(m); return { score: m + 1, label: SC.levels[l].name, color: SC.levels[l].color }; };
+const overall = levels => { const v = levels.filter(x => x !== null && x !== undefined); if (!v.length) return { score: null, label: 'n/a', color: 'var(--yout)' };
+  const m = v.reduce((a, b) => a + b, 0) / v.length, l = Math.round(m); return { score: m + 1, label: SC.levels[l].name, color: lev(l) }; };
 const overallChip = levels => { const o = overall(levels); return o.score === null ? '–' : `<span class="chip" style="background:${o.color}">${o.label} ${nf(o.score, 1)}/5</span>`; };
-const hexRgb = hx => [1, 3, 5].map(i => parseInt(hx.slice(i, i + 2), 16));
 const kindOf = name => stat.room_kind[name] || stat.room_kind[roomOf(name)] || 'living';
 const LONG_STAY = ['living', 'bedroom', 'kitchen'];
-const TYPE_COLOR = { BR: '#1f7a45', INT: '#2f6ca8', RULE: '#7655b5' };
 const bf = v => nf(v, Number.isInteger(v) ? 0 : 1);
 const bandRange = b => b.lo === null ? X(`below ${bf(b.hi)}`, `abaixo de ${bf(b.hi)}`) : b.hi === null ? X(`${bf(b.lo)} or more`, `${bf(b.lo)} ou mais`) : X(`${bf(b.lo)} to ${bf(b.hi)}`, `${bf(b.lo)} a ${bf(b.hi)}`);
 const OUTDOORS = 'OUTDOORS (for reference)';
 const fname = n => LANG === 'pt' ? (stat.facade_pt[n] ?? n) : n;
 const cItem = r => LANG === 'pt' ? r.item_pt : r.item;
 // "Calculated with" line under a heading: which engine produced the numbers (details in the Method tab)
-const etag = (...keys) => { const R = ((stat.methods || {})[LANG] || {}).engine_registry; if (!R) return ''; return `<div class="small mut" style="border-left:3px solid #7aa2c8;padding:1px 6px;margin:2px 0 6px">${X('Calculated with', 'Calculado com')}: <b>${keys.filter(k => R[k]).map(k => R[k].name).join(' + ')}</b> · ${X('details in the Method tab', 'detalhes na aba Método')}</div>`; };
+const etag = (...keys) => { const R = ((stat.methods || {})[LANG] || {}).engine_registry; if (!R) return ''; return `<div class="small mut etag">${X('Calculated with', 'Calculado com')}: <b>${keys.filter(k => R[k]).map(k => R[k].name).join(' + ')}</b> · ${X('details in the Method tab', 'detalhes na aba Método')}</div>`; };
 const unitFix = u => String(u).replace('2', '²');
 
 // the house's own values for each scale: [{name, value, text}]
@@ -577,10 +450,10 @@ function houseList(key) {
 
 function scaleBlock(key) {
   const s = SC.scales[key];
-  let h = `<div class="scale"><div class="stitle">${s.title} <span class="badge" style="background:${TYPE_COLOR[s.type]}">${SC.types[s.type]}</span></div>`;
+  let h = `<div class="scale"><div class="stitle">${s.title} <span class="badge">${SC.types[s.type]}</span></div>`;
   h += `<div class="small">${s.what}</div><table class="bands">`;
   for (const b of s.bands)
-    h += `<tr><td style="width:36%"><span class="chip" style="background:${SC.levels[b.level].color}">${b.label} ${b.level + 1}/5</span></td><td class="rng">${bandRange(b)} ${s.unit}</td><td class="mean">${b.meaning}</td></tr>`;
+    h += `<tr><td style="width:36%"><span class="chip" style="background:${lev(b.level)}">${b.label} ${b.level + 1}/5</span></td><td class="rng">${bandRange(b)} ${s.unit}</td><td class="mean">${b.meaning}</td></tr>`;
   h += '</table>';
   const list = houseList(key);
   if (list.length) h += `<div class="small"><b>${X('This house', 'Esta casa')}:</b> ` + list.map(x => `${x.name} ${x.text} ${chip(key, x.value)}`).join(' &nbsp;·&nbsp; ') + '</div>';
@@ -700,7 +573,6 @@ function buildYear() {
   h += `</table><h3>${X('Direct sun reaching the floor (hours per day, by month)', 'Sol direto que chega ao piso (horas por dia, por mês)')}</h3>${etag('fast')}<table><tr><th>${room}</th>` + monthsShort().map(m => `<th>${m[0]}</th>`).join('') + '</tr>';
   for (const zn of Object.keys(stat.sun_month)) h += `<tr><td>${rn(zn)}</td>` + stat.sun_month[zn].map(v => `<td>${nf(v, 1)}</td>`).join('') + '</tr>';
   $('tab-year').innerHTML = h + '</table>';
-  $('tab-year').querySelectorAll('[data-goto]').forEach(b => { b.onclick = () => { document.querySelector(`[data-tab=${b.dataset.goto}]`).click(); $('right').scrollTop = 0; }; });
 }
 
 // Summary of the studies the room table above does not cover; a line is left out when its study did not run
@@ -777,7 +649,7 @@ function buildGood() {
     [X('Sun on the outside of the house', 'Sol por fora da casa'), ['wall_sun_summer', 'wall_sun_winter']],
     [X('Walls and roof (NBR 15575 simplified method)', 'Paredes e cobertura (método simplificado da NBR 15575)'), ['wall_u', 'wall_ct', 'roof_u']],
   ];
-  const badge = t => `<span class="badge" style="background:${TYPE_COLOR[t]}">${SC.types[t]}</span>`;
+  const badge = t => `<span class="badge">${SC.types[t]}</span>`;
   let h = '<div class="small">' + X(`Every number in this viewer, with what counts as <b>good</b> or <b>bad</b>, on a <b>level from 1 (bad) to 5 (excellent)</b>. ${badge('BR')} from ABNT; ${badge('INT')} used where no Brazilian number exists; ${badge('RULE')} is our own guideline where no norm gives a number.`,
     `Todos os números deste visualizador, com o que conta como <b>bom</b> ou <b>ruim</b>, em um <b>nível de 1 (péssimo) a 5 (excelente)</b>. ${badge('BR')} da ABNT; ${badge('INT')} usado onde não há número brasileiro; ${badge('RULE')} é uma orientação nossa onde nenhuma norma dá um número.`) + '</div>';
   for (const [title, keys, lamps] of groups) {
@@ -787,7 +659,7 @@ function buildGood() {
   }
   const cc = stat.construction_check;
   h += `<h3>${X('Pass / fail summary of the walls and roof', 'Resumo de atende / não atende das paredes e da cobertura')}</h3>${etag('fast')}<table><tr><th>Item</th><th>${X('Value', 'Valor')}</th><th>${X('Limit', 'Limite')}</th><th></th><th>φ (h)</th><th>FSo (%)</th><th></th></tr>`;
-  for (const r of cc) h += `<tr><td>${cItem(r)}</td><td>${nf(r.value, r.value < 10 ? 2 : 0)} ${unitFix(r.unit)}</td><td>${r.limit.replace('.', LANG === 'pt' ? ',' : '.')}</td><td><span class="chip" style="background:${r.passes ? SC.levels[4].color : SC.levels[0].color}">${r.passes ? X('meets', 'atende') : X('does not meet', 'não atende')}</span></td></tr>`;
+  for (const r of cc) h += `<tr><td>${cItem(r)}</td><td>${nf(r.value, r.value < 10 ? 2 : 0)} ${unitFix(r.unit)}</td><td>${r.limit.replace('.', LANG === 'pt' ? ',' : '.')}</td><td><span class="chip" style="background:${r.passes ? lev(4) : lev(0)}">${r.passes ? X('meets', 'atende') : X('does not meet', 'não atende')}</span></td></tr>`;
   h += `</table><div class="small mut">${X(`Assumed wall paint absorptance ${cc[0].assumed_absorptance} (light colours ≤ 0.6) and roof absorptance ${cc[2].assumed_absorptance} (red clay tile). Limits change with colour: a lighter roof gets a more generous U limit.`,
     `Absortância suposta da pintura da parede ${nf(cc[0].assumed_absorptance, 2)} (cores claras ≤ 0,6) e da cobertura ${nf(cc[2].assumed_absorptance, 2)} (telha cerâmica vermelha). Os limites mudam com a cor: uma cobertura mais clara tem um limite de U mais generoso.`)}</div>`;
   $('tab-good').innerHTML = h;
@@ -823,7 +695,7 @@ function buildMat() {
     h += `<div class="small mut">${X('Linked from the Catalog & IFC Pairings workspace. Click an item to focus the 3D camera on that opening.', 'Vinculados pelo Catálogo e Vínculos IFC. Clique em um item para focar a câmera 3D na abertura.')}</div>`;
     for (const k of opKeys) {
       const p = opMap[k];
-      const img = p.photo_url ? `<img src="${esc(p.photo_url)}" alt="" onerror="this.style.display='none'" style="width:46px;height:46px;object-fit:cover;border-radius:6px;border:1px solid #2b3a4f;flex:none">` : '';
+      const img = p.photo_url ? `<img src="${esc(p.photo_url)}" alt="" onerror="this.style.display='none'" style="width:46px;height:46px;object-fit:cover;border-radius:6px;border:1px solid var(--line2);flex:none">` : '';
       const dim = (p.w != null && p.h != null) ? `${nf(p.w, 2)}×${nf(p.h, 2)} m` : '–';
       h += `<div class="scale" style="display:flex;gap:8px;align-items:center;cursor:pointer" data-focus-opening="${esc(k)}">${img}<div style="min-width:0;flex:1"><div class="stitle">${esc(p.name)}</div><div class="small mut">${esc(k)}${p.brand ? ' · ' + esc(p.brand) : ''}</div><div class="small">${dim} · ${Math.round((p.effective_open_frac ?? p.open_frac ?? 0) * 100)}% ${X('free', 'livre')} · R$ ${nf(p.price_brl ?? 0)}</div></div></div>`;
     }
@@ -843,11 +715,11 @@ function buildMat() {
 
 
 // ---------------------------------------------------------------- upgrades, LEED and method tabs ---------------------------------------
-const CONF_COL = { verified: '#2e9e5b', typical: '#f2c94c', assumption: '#f2994a' };
+const CONF_COL = { verified: 'var(--l4)', typical: 'var(--l3)', assumption: 'var(--l2)' };
 const confChip = c => `<span class="chip" style="background:${CONF_COL[c]}">${X({ verified: 'verified', typical: 'typical', assumption: 'assumption' }[c], { verified: 'verificado', typical: 'típico', assumption: 'suposição' }[c])}</span>`;
 // "Suggested materials" (walls and roofs that beat the current ones) and the NBR 15220-3 guideline table; numbers come from summary.json via static.json
 const limText = s => { s = String(s).replace('<=', '≤').replace('>=', '≥'); return LANG === 'pt' ? s.replace('no requirement', 'sem exigência').replace(/\./g, ',') : s; };
-const verdictChip = v => `<span class="chip" style="background:${{ pass: SC.levels[4].color, fail: SC.levels[0].color, depends: SC.levels[2].color }[v] || '#9aa5b1'}">${{ pass: X('meets', 'atende'), fail: X('does not meet', 'não atende'), depends: X('depends on the zone', 'depende da zona') }[v] || v}</span>`;
+const verdictChip = v => `<span class="chip" style="background:${{ pass: lev(4), fail: lev(0), depends: lev(2) }[v] || 'var(--yout)'}">${{ pass: X('meets', 'atende'), fail: X('does not meet', 'não atende'), depends: X('depends on the zone', 'depende da zona') }[v] || v}</span>`;
 function suggestionsHtml() {
   const ms = stat.material_suggestions, g = stat.nbr15220_3, cz = stat.construction_zone || {};
   const sv = d => (d && typeof d === 'object') ? (d[LANG] || d.en) : d;
@@ -864,7 +736,7 @@ function suggestionsHtml() {
       t += `<div style="overflow-x:auto"><table><tr><th>${X('Construction', 'Construção')}</th><th>Δ ${X('comfortable h/yr', 'h confortáveis/ano')}</th><th>Δ ${X('cooling', 'refrigeração')} ${CUR}/${X('yr', 'ano')}</th>${HEAT ? `<th>Δ ${X('heating', 'aquecimento')} ${CUR}/${X('yr', 'ano')}</th>` : ''}<th>U</th><th>CT</th><th>φ</th><th>FSo</th><th>NBR 15575</th><th>${X('Confidence', 'Confiança')}</th></tr>`;
       for (const s of items) {
         const lbl = LANG === 'pt' ? s.label_pt : s.label_en;
-        const warn = s.winter_warning ? `<br><span class="chip" style="background:${SC.levels[1].color}">${X('colder winters', 'inverno mais frio')}: ${sgn(s.d_too_cold_hours)} ${X('cold h', 'h de frio')}</span>` : '';
+        const warn = s.winter_warning ? `<br><span class="chip" style="background:${lev(1)}">${X('colder winters', 'inverno mais frio')}: ${sgn(s.d_too_cold_hours)} ${X('cold h', 'h de frio')}</span>` : '';
         t += `<tr><td style="text-align:left;min-width:180px" title="${esc(s.source)}">${esc(lbl.length > 60 ? lbl.slice(0, 58) + '…' : lbl)}${warn}</td><td><b>${sgn(s.d_comfort_hours)}</b></td><td>${sgn(s.d_cooling_cost_year)}</td>${HEAT ? `<td>${s.d_heating_cost_year === null ? '–' : sgn(s.d_heating_cost_year)}</td>` : ''}<td>${nf(s.U, 2)}</td><td>${nf(s.CT, 0)}</td><td>${nf(s.phi, 1)}</td><td>${nf(s.FSo, 1)}</td><td>${verdictChip(s.nbr15575.verdict)}</td><td>${confChip(s.confidence)}</td></tr>`;
       }
       return t + '</table></div>';
@@ -898,7 +770,7 @@ function heatProductsHtml(HP) {      // the real product behind each heat techni
   let h = `<h3>${X('Real products, studies and sources', 'Produtos reais, estudos e fontes')}</h3><div class="small">${X('Each technique against the heat uses a real product whose maker publishes the value. Pages read on', 'Cada técnica contra o calor usa um produto real cujo fabricante publica o valor. Páginas lidas em')} ${L === 'pt' ? HP.read.split('-').reverse().join('/') : HP.read}. ${X('A reference, not a recommendation to buy.', 'É uma referência, não uma recomendação de compra.')}</div>`;
   for (const t of HP.techniques) {
     h += `<details class="heatp"><summary><b>${esc(t[L])}</b></summary><div class="small">${esc(t['how_' + L])} <b>${esc(t['warn_' + L])}</b></div><table><tr><th>${X('Brand and product', 'Marca e produto')}</th><th>${X('What it publishes', 'O que publica')}</th><th>${X('Source', 'Fonte')}</th></tr>`;
-    for (const p of t.products) h += `<tr><td><b>${esc(p.brand)}</b> ${esc(p.name)}</td><td style="text-align:left"><span class="chip" style="background:${['sri', 'claim', 'none'].includes(p.publishes) ? '#f2994a' : '#2e9e5b'}">${kinds[p.publishes] || esc(p.publishes)}</span> ${esc(p['value_' + L])}<div class="small mut">${esc(p['note_' + L])}</div></td><td>${link(p.url)}</td></tr>`;
+    for (const p of t.products) h += `<tr><td><b>${esc(p.brand)}</b> ${esc(p.name)}</td><td style="text-align:left"><span class="chip" style="background:${['sri', 'claim', 'none'].includes(p.publishes) ? 'var(--l2)' : 'var(--l4)'}">${kinds[p.publishes] || esc(p.publishes)}</span> ${esc(p['value_' + L])}<div class="small mut">${esc(p['note_' + L])}</div></td><td>${link(p.url)}</td></tr>`;
     h += '</table>';
     if (t.not_found.length) h += `<div class="small mut">${X('Brands for which we found no published value (web searches, not proof that it does not exist)', 'Marcas em que não achamos valor publicado (buscas na internet, não prova de que não exista)')}: ${esc(t.not_found.join(', '))}.</div>`;
     h += t.studies.length ? `<div class="small"><b>${X('Independent studies', 'Estudos independentes')}</b><ul>${t.studies.map(s => `<li>${esc(s[L])} ${link(s.url)}</li>`).join('')}</ul></div>` : `<div class="small mut">${X('No independent study that we could open and read was found for this one.', 'Não achamos estudo independente que pudéssemos abrir e ler para esta.')}</div>`;
@@ -913,7 +785,7 @@ function buildUp() {
     'Cada melhoria é simulada no ano inteiro e comparada com a casa como ela é hoje. A lã fica sobre o forro; vedação = borrachas e escovas nas esquadrias e portas; brise fixo = projeção horizontal sobre cada janela; persianas móveis fecham quando o sol na janela é forte.')}</div>`;
   h += `<h3>${X('Results by upgrade', 'Resultados por melhoria')}</h3>${etag('fast')}<table>${th(X('Upgrade', 'Melhoria'), X('Comfort', 'Conforto'), X('Hottest', 'Máxima'), X(`Cooling ${CUR}/yr`, `Resfriamento ${CUR}/ano`), ...(HEAT ? [X(`Heating ${CUR}/yr`, `Aquecimento ${CUR}/ano`)] : []), X('Bill change', 'Variação da conta'))}`;
   for (const r of R) {
-    const d = r.d_total_cost, col = d < -1 ? '#2e9e5b' : '#9aa5b1';
+    const d = r.d_total_cost, col = d < -1 ? 'var(--l4)' : 'var(--yout)';
     h += `<tr><td><b>${LANG === 'pt' ? r.package_pt : r.package}</b><div class="small mut">${LANG === 'pt' ? r.what_pt : r.what_en}</div></td><td>${nf(r['avg_comfort_%'], 1)}%</td><td>${nf(r.avg_peak_T, 1)}°C</td><td>${CUR} ${nf(r.cooling_cost_year)}</td>${HEAT ? `<td>${CUR} ${nf(r.heating_cost_year)}</td>` : ''}<td><span class="chip" style="background:${col}">${d > 0 ? '+' : ''}${CUR} ${nf(d)}</span></td></tr>`;
   }
   h += `</table><div class="small mut">${X('Negative = saving per year. Upgrade prices are not included: divide a quotation by the yearly saving to get the payback time.', 'Negativo = economia por ano. Os preços das melhorias não estão incluídos: divida um orçamento pela economia anual para obter o retorno.')}</div>`;
@@ -987,7 +859,7 @@ function buildUp() {
       'Casa real x casa de referência (paredes de 100 mm, cobertura de telha + câmara de ar + laje, janelas de 17% do piso): parcela das horas ocupadas com temperatura operativa entre 18 e 26 °C nos dormitórios e na sala, janelas abertas só quando ocupado (EnergyPlus + AirflowNetwork). Seção 11.4 da norma (tabelas conferidas com o projeto público).')}</div>`;
     h += `<table>${th(X('Package', 'Pacote'), 'PHFT', 'ΔPHFT', 'Tmax', 'Tmin', X('Load reduction', 'Redução da carga'), X('Level', 'Nível'))}`;
     for (const r of NB.packages || []) h += `<tr><td>${LANG === 'pt' ? r.package_pt : r.package}</td><td>${nf(r.PHFT_real, 1)}%</td><td>${nf(r.dPHFT, 1)}</td><td>${nf(r.Tomax_real, 1)}</td><td>${nf(r.Tomin_real, 1)}</td><td>${nf(r['RedCgTT_%'], 1)}%</td><td><b>${LVN[r.level] ?? r.level}</b></td></tr>`;
-    h += `</table><div class="box small" style="margin-top:6px"><b>${X('House as it is', 'Casa como está')}:</b> PHFT ${nf(b.PHFT_real, 1)}% ${X('vs reference', 'contra a referência')} ${nf(b.PHFT_ref, 1)}% · Tmax ${nf(b.Tomax_real, 1)} / ${nf(b.Tomax_ref, 1)} °C · Tmin ${nf(b.Tomin_real, 1)} / ${nf(b.Tomin_ref, 1)} °C · ${X('level', 'nível')}: <b>${LVN[b.level]}</b> (${X('needs ΔPHFT', 'precisa de ΔPHFT')} ≥ ${nf(b.dPHFT_min, 1)} ${X('for the intermediate / superior levels', 'para os níveis intermediário / superior')}) · ${X('wind pressure', 'pressão do vento')}: ${NB.cp_source}${NB.generic_cp ? ' · ' + X('with generic Cp', 'com Cp genérico') + ': PHFT ' + nf(NB.generic_cp.PHFT_real, 1) + '% / ' + nf(NB.generic_cp.PHFT_ref, 1) + '%' : ''}</div>`;
+    h += `</table><div class="box small" style="margin-top:6px"><b>${X('House as it is', 'Casa como está')}:</b> PHFT ${nf(b.PHFT_real, 1)}% ${X('vs reference', 'contra a referência')} ${nf(b.PHFT_ref, 1)}% · Tmax ${nf(b.Tomax_real, 1)} / ${nf(b.Tomax_ref, 1)} °C · Tmin ${nf(b.Tomin_real, 1)} / ${nf(b.Tomin_ref, 1)} °C · ${X('level', 'nível')}: <b>${LVN[b.level]}</b> (${X('needs ΔPHFT', 'precisa de ΔPHFT')} ≥ ${nf(b.dPHFT_min, 1)} ${X('for the intermediate / superior levels', 'para os níveis intermediário / superior')}) · ${X('wind pressure', 'pressão do vento')}: ${LANG === 'pt' ? NB.cp_source.replace('Swami and', 'Swami e').replace('generic', 'genérico').replace('wind directions', 'direções de vento') : NB.cp_source}${NB.generic_cp ? ' · ' + X('with generic Cp', 'com Cp genérico') + ': PHFT ' + nf(NB.generic_cp.PHFT_real, 1) + '% / ' + nf(NB.generic_cp.PHFT_ref, 1) + '%' : ''}</div>`;
     const LV = ((stat.methods || {})[LANG] || {}).levels || [];
     if (LV.length) {
       h += `<h3>${X('The levels of the standard and what they mean for living in the house', 'Os níveis da norma e o que significam para morar na casa')}</h3><table>${th(X('Level', 'Nível'), X('What the standard asks', 'O que a norma exige'), X('What living in the house is like', 'Como é morar na casa'), X('In this house', 'Nesta casa'))}`;
@@ -1153,6 +1025,7 @@ function bioHtml() {
       'Cenário de parede verde: uma placa idealizada de folhagem de 0,4 m de espessura e 4 m de largura, 0,2 m à frente do obstáculo que cada janela bloqueada enxerga (obstáculo mais próximo a menos de 4 m e 60% ou mais da abertura). A figura e o primeiro número usam uma placa de 1,8 m de altura (uma parede trepadeira da altura do muro mais baixo); “até” é um limite superior com uma placa de 3,4 m. Medido só nas vistas; os números do caso base não mudam; não é um projeto de plantio.')}</div><img loading="lazy" src="assets/bio/bio_scn_green_wall_${LANG}.png" style="width:100%;border-radius:6px;background:#fff;margin:6px 0">`;
   return h;
 }
+let bioPick = HASH.get('bio') || '';                                  // room of the picture, from the address or the last camera inside a room
 function buildBio() {
   const h = bioHtml(); $('tab-bio').innerHTML = h;
   const sel = $('bioRoom'), im = $('bioView'); if (!sel || !im) return;
@@ -1222,7 +1095,7 @@ function engineDetails(M) {
     h += `<div class="scale"><div class="stitle">${d.name}</div><div class="small"><b>${X('Used for', 'Usado para')}:</b> ${d.uses}</div>`
       + `<div class="small"><b>${X('Parameters', 'Parâmetros')}:</b><br>${d.params.map(x => '• ' + x).join('<br>')}</div>`
       + `<div class="small"><b>${X('Formulas', 'Fórmulas')}:</b><br>${d.formulas.map(x => '• ' + x).join('<br>')}</div>`
-      + `<div class="small mut"><b>${X('References', 'Referências')}:</b><br>${d.refs.map(([a, u]) => `• ${a} — <a href="${u}" target="_blank" style="color:var(--acc)">${u.replace(/^https?:\/\//, '').slice(0, 48)}</a>`).join('<br>')}</div></div>`;
+      + `<div class="small mut refs_"><b>${X('References', 'Referências')}:</b><br>${d.refs.map(([a, u]) => `• ${a} — <a href="${u}" target="_blank" style="color:var(--acc)">${u.replace(/^https?:\/\//, '').slice(0, 48)}</a>`).join('<br>')}</div></div>`;
   return h;
 }
 function engineModelsMethHtml() {
@@ -1250,18 +1123,15 @@ function buildMeth() {
   h += `<h3>${L.modules}</h3>`;
   for (const m of M.modules)
     h += `<div class="scale"><div class="stitle">${m.title} <span class="badge" style="background:${m.conf_color};color:#111">${L.conf}: ${m.conf_label}</span></div><div class="small">${m.text}</div><div class="small mut">${L.why}: ${m.why}</div></div>`;
-  h += `<h3>${L.refs}</h3><div class="small">` + M.references.map(([a, u]) => `• ${a} — <a href="${u}" target="_blank" style="color:var(--acc)">${u.replace(/^https?:\/\//, '').slice(0, 48)}</a>`).join('<br>') + '</div>';
+  h += `<h3>${L.refs}</h3><div class="small refs_">` + M.references.map(([a, u]) => `• ${a} — <a href="${u}" target="_blank" style="color:var(--acc)">${u.replace(/^https?:\/\//, '').slice(0, 48)}</a>`).join('<br>') + '</div>';
   $('tab-meth').innerHTML = h;
   $('tab-meth').querySelectorAll('[data-set-model]').forEach(b => b.onclick = () => {
     setModel(b.dataset.setModel);
-    if (phone()) closeAll();
   });
 }
-function renderModelNotes() {
-  const el = $('modelNotes'); if (!el) return;
+function modelNotes() {
   const note = (PROJ.version_note || '').trim();
-  if (!note) { el.classList.add('hide'); return; }
-  const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  if (!note) return '';
   const title = PROJ.version ? (PROJ.version_label && PROJ.version_label !== PROJ.version ? `${PROJ.version} · ${PROJ.version_label}` : PROJ.version) : X('Model notes', 'Notas do modelo');
   let body = '', last = 0;
   for (const m of note.matchAll(/https?:\/\/[^\s)"'<>]+/g)) {
@@ -1271,245 +1141,192 @@ function renderModelNotes() {
     last = m.index + m[0].length;
   }
   body += esc(note.slice(last));
-  el.innerHTML = `<summary><span>${esc(title)}</span><span class="mut small" style="margin-left:auto">${X('Model notes', 'Notas do modelo')}</span></summary><div class="mbody">${body}</div>`;
-  el.classList.remove('hide');
+  return `<details class="mnote" id="modelNotes" data-d="notes"><summary><span>${esc(title)}</span><span class="mut">${X('Notes of this version', 'Notas desta versão')}</span></summary><div class="mbody">${body}</div></details>`;
 }
-renderModelNotes(); buildYear(); buildGood(); buildMat(); buildUp(); buildBio(); buildMeth();
-document.querySelectorAll('[data-tab]').forEach(b => b.onclick = () => {
-  document.querySelectorAll('[data-tab]').forEach(x => x.classList.toggle('on', x === b));
-  for (const t of ['cmp', 'live', 'now', 'year', 'good', 'mat', 'up', 'bio', 'meth']) $('tab-' + t).classList.toggle('hide', t !== b.dataset.tab);
+
+// ---------------------------------------------------------------- the page around the scene (page.js) --------------
+/** Every table of a question goes under its answer, folded: one line per table, opened by who wants the whole account. */
+const TITLES = [['Seus quartos', 'Os quartos em resumo'], ['Nível geral', 'Nota de cada cômodo, de 1 a 5'], ['Outros estudos', 'Os outros estudos, em uma linha cada'], ['Há luz natural', 'Tem luz de dia no meio do cômodo?'], ['Quanto do ambiente', 'Dá para deixar a lâmpada apagada?'], ['Sol nas janelas', 'Sol na janela e sol que ofusca'], ['Janelas: tamanho', 'Tamanho das janelas e quanto elas abrem'], ['Custo de refrigerar', 'Conta do ar-condicionado, por cômodo'], ['Custo de aquecer', 'Conta do aquecimento, por cômodo'], ['Conforto térmico', 'Horas quentes e frias demais, por cômodo'], ['Dias de projeto', 'O dia mais quente e o mais frio do ano'], ['Ventilação cruzada', 'O vento atravessa o cômodo?'], ['Energia solar por fora', 'Sol em cada parede e no telhado'], ['Sol direto que', 'Horas de sol no piso, mês a mês'],
+  ['Lâmpadas', 'Quantas lâmpadas instalar'], ['Resumo de atende', 'Paredes e telhado passam na norma?'], ['Construção suposta', 'Do que a casa é feita'], ['Quanto importam', 'Quanto muda trocar os materiais?'], ['Produtos do catálogo', 'Janelas e portas com produto escolhido'], ['Diretrizes', 'O que a norma aconselha para este clima'], ['Materiais sugeridos', 'Materiais que o estudo sugere'], ['Produtos reais', 'Produtos de verdade e de onde vêm'],
+  ['Resultados por melhoria', 'Todas as melhorias e a origem dos números'], ['Melhorias dirigidas', 'Melhorias em janelas ou paredes escolhidas'], ['Qual lã', 'Qual lã, e de que espessura?'], ['Valores usados', 'Valores usados e quanto confiar neles'], ['Pré-avaliação', 'Pontos de luz natural no selo LEED'], ['Motor de referência: EnergyPlus', 'As melhorias na conta detalhada (EnergyPlus)'], ['NBR 15575-1', 'A casa passa na norma brasileira?'], ['Os níveis', 'O que significa cada nível da norma'], ['Como o ar', 'Por onde o ar passa no ano'], ['Alterações da planta', 'Mudanças na planta que ajudam o vento'], ['O que cada janela', 'O que cada janela e porta de vidro faz'], ['Quanto as aberturas', 'Quanto as aberturas grandes precisam abrir'], ['Motor de referência: Radiance', 'A luz na conta detalhada (Radiance)'],
+  ['Matriz', '14 formas de trazer a natureza para casa'], ['Índice de Cura', 'Nota de ligação com a natureza'], ['Vista para fora', 'O que se vê de cada janela'], ['Umidade', 'Umidade e mofo'], ['Sugestões', 'O que fazer, do mais fácil ao mais difícil'], ['Motores de referência', 'Quem fez as contas'], ['Modelos enviados', 'O que cada programa recebeu'], ['Os motores em detalhe', 'Cada programa em detalhe'], ['CFD do vento', 'O vento em volta da casa'], ['Quanto confiar', 'Quanto confiar na conta do vento'], ['Software', 'Programas usados'], ['Etapas', 'Passo a passo, e quanto confiar em cada um']];
+const unfolded = new Set();                                   // tables left open stay open when the tab is written again (language, another material)
+function fold(k) {
+  const tab = $('tab-' + k), first = [...tab.childNodes], top = document.createElement('div'), head = document.createElement('h3'); let into = null;
+  head.className = 'fh'; head.textContent = X('The whole account', 'A conta completa'); tab.replaceChildren(head);
+  for (const n of first) {
+    if (n.nodeName === 'H3') {
+      const t = n.textContent.trim(), d = document.createElement('details'), s = document.createElement('summary'), id = `${k}|${tab.querySelectorAll('details.fd').length}`; d.className = 'fd'; d.open = unfolded.has(id); d.addEventListener('toggle', () => d.open ? unfolded.add(id) : unfolded.delete(id));
+      s.innerHTML = page.ic('cr'); const b = document.createElement('span'); b.textContent = LANG === 'pt' ? TITLES.find(q => t.startsWith(q[0]))?.[1] ?? t : t; s.append(b); s.title = t; into = document.createElement('div'); into.className = 'fb'; d.append(s, into); tab.append(d);
+    } else if (into) into.append(n); else top.append(n);
+  }
+  if (top.textContent.trim()) head.after(top);
+}
+const BUILD = { year: buildYear, good: buildGood, mat: buildMat, up: buildUp, bio: buildBio, meth: buildMeth };
+function build(k) { BUILD[k](); fold(k); }
+
+let hasPdf = false, airLost = '', liveLoading = null;
+const page = createPage({ resting: () => resting(),
+  S, X, nf, rn, stat, hourly, CUR, zoneNames, roomOf, kindOf, rateOf, esc, st, views, embed: EMBED, street: FRONT_AZ !== null, models: Object.keys(engineGroups), lang: () => LANG, SC: () => SC, areaOf: zn => zoneMeshes[zn].area, solar: (d, h) => solar(d, h, LAT, LON, TZ), compassOf,
+  live: () => live, cmp: () => cmp, refresh, view: goTo, zoom: k => { moved = true; zoomBy(k); }, setModel, setLang, modelKey, notes: modelNotes, pdf: () => hasPdf ? LANG === 'pt' ? 'reports/Relatorio_Casa.pdf' : 'reports/House_Report.pdf' : '', get airLost() { return airLost; },
+  air: on => liveMode(on),
 });
+for (const k of Object.keys(BUILD)) build(k);
 
-// ---------------------------------------------------------------- controls ---------------------------------------
-$('doy').oninput = e => { S.doy = +e.target.value; refresh(); };
-$('hour').oninput = e => { S.hour = +e.target.value; refresh(); };
-document.querySelectorAll('[data-p]').forEach(b => b.onclick = () => { const [d, h] = b.dataset.p.split(',').map(Number); S.doy = d; S.hour = h; refresh(); });
-document.querySelectorAll('input[name=ov]').forEach(r => r.onchange = () => { liveMode(false); r.checked = true; S.overlay = r.value; $('seasonRow').classList.toggle('hide', r.value !== 'wall'); cmp?.relabel(); refresh(); });
-if (engineModels && Object.keys(engineGroups).length) {
-  $('modelSection')?.classList.remove('hide');
-  if (engineGroups.cfd) $('mdlCfdRow')?.classList.remove('hide');
+// ---- the air: what is open, and the calculation made again for it (data/live.json written by tools/live_house.py)
+/** Loads the data once. A file that is missing leaves the other questions as they are. */
+function loadLive() {
+  return liveLoading ??= Promise.all([import('./live.js'), fetch('data/live.json').then(r => { if (!r.ok) throw new Error(r.status); return r.json(); }).then(async H => { if (H.wind) H.windField = await fetch('data/wind.json').then(r => r.ok ? r.json() : null).catch(() => null); return H; })]).then(([m, H]) => {
+    live = m.createLive({ scene, camera, renderer, meshes, around: AROUND, zoneMeshes, zoneNames, roomOf, S, page, tags, box, toScreen, sun: { LAT, LON, TZ }, m2t, srgb, mix, cv, X, nf, rn, esc, compassOf, refresh, draw: () => { dirty = true; }, resting: () => resting(), inRoom, lang: () => LANG, country: stat.project.country, changed: () => cmp?.liveChanged(), embed: EMBED,
+      comfort: () => { const h = clamp((Math.floor(S.doy) - 1) * 24 + Math.floor(S.hour), 0, 8759); return [hourly.lo80[h], hourly.hi80[h]]; } }, H); return live;
+  });
 }
-document.querySelectorAll('input[name=mdl]').forEach(r => r.onchange = () => setModel(r.value));
-document.querySelectorAll('[data-s]').forEach(b => b.onclick = () => { S.season = b.dataset.s; document.querySelectorAll('[data-s]').forEach(x => x.classList.toggle('on', x === b)); refresh(); });
-$('shadows').onchange = refresh; $('labels').onchange = refresh; $('ghost').onchange = refresh;
-$('sunpath').onchange = () => { pathGroup.visible = $('sunpath').checked; };
-const speed = () => +$('speed').value;
-function stopPlay() { if (S.playing) { cancelAnimationFrame(S.playing.id); S.playing = null; } $('playDay').classList.remove('on'); $('playYear').classList.remove('on'); }
-function play(kind) {
-  const wasThis = S.playing && S.playing.kind === kind; stopPlay(); if (wasThis) return;
-  $(kind === 'day' ? 'playDay' : 'playYear').classList.add('on');
-  let last = performance.now(); S.playing = { kind, id: 0 };
-  const tick = now => {
-    const dt = (now - last) / 1000; last = now;
-    if (kind === 'day') { S.hour += dt * speed() * 0.6; if (S.hour >= 23.75) S.hour = 0; }
-    else { S.doy += dt * speed() * 12; if (S.doy >= 365) S.doy = 1; S.doy = Math.max(1, S.doy); }
-    S.doy = Math.round(S.doy * 100) / 100; refresh();
-    S.playing.id = requestAnimationFrame(tick);
-  };
-  S.playing.id = requestAnimationFrame(tick);
-}
-$('playDay').onclick = () => { liveMode(false); play('day'); }; $('playYear').onclick = () => { liveMode(false); play('year'); };
-
-// ---- live air: open and close things in the 3D view (data/live.json written by tools/live_house.py)
-let liveLoading = null;
 async function liveMode(want) {
-  if (!want && !live?.on) return; if (want && live?.on) return;
   if (want && !live) {
-    toast(X('Preparing the house (up to half a minute the first time) ...', 'Preparando a casa (até meio minuto na primeira vez) ...'), 60000);
-    try {
-      live = await (liveLoading ??= Promise.all([import('./live.js?v=4'), fetch('data/live.json').then(r => { if (!r.ok) throw new Error(r.status); return r.json(); }).then(async H => { if (H.wind) H.windField = await fetch('data/wind.json').then(r => r.ok ? r.json() : null).catch(() => null); return H; })]).then(([m, H]) => m.createLive({
-        scene, camera, renderer, meshes, around: AROUND, zoneMeshes, zoneNames, roomOf, S, hemi, $, m2t, srgb, ramp, textSprite, setSprite, X, nf, rn, dateOf, fmtHour, compassOf, refresh, lang: () => LANG, country: stat.project.country, legend: setLegend, leave: () => liveMode(false), openLive: () => { $('liveTab').click(); if (phone()) closeAll(); setPanel('tgRight', 'right', false); $('right').scrollTop = 0; }, sheetOpen, changed: () => cmp?.liveChanged(), embed: EMBED,
-        comfort: () => { const h = clamp((Math.floor(S.doy) - 1) * 24 + Math.floor(S.hour), 0, 8759); return [hourly.lo80[h], hourly.hi80[h]]; } }, H)));
-    } catch (e) {
-      liveLoading = null; console.warn('live mode', e);
-      toast(X('This analysis has no data for the live mode. Open it in the House3D app, or run it again.', 'Esta análise não tem os dados do modo ao vivo. Abra pelo aplicativo House3D ou rode de novo.'), 9000); return;
+    try { airLost = ''; await loadLive(); } catch (e) {
+      liveLoading = null; console.warn('air', e); airLost = X('This analysis has no data for the air. Open it in the House3D app, or run it again.', 'Esta análise não tem os dados do ar. Abra pelo aplicativo House3D ou rode de novo.'); refresh(); return;
     }
-    toast('');
   }
-  if (want) {
-    beforeLive = { overlay: S.overlay === 'none' || S.overlay === 'fig' ? 'temp' : S.overlay, doy: S.doy, hour: S.hour };
-    stopPlay(); welcome(false); if (S.model !== 'ifc') setModel('ifc'); S.overlay = 'none'; document.querySelectorAll('input[name=ov]').forEach(r => { r.checked = false; }); $('seasonRow').classList.add('hide');
-    if (phone()) { closeAll(); layout(); fly(...viewAt('aerial', (innerWidth > innerHeight ? 1 : 0.82) * (cmp?.far || 1))); }
-  } else {                                                 // back to what was on the screen before
-    Object.assign(S, beforeLive); const r = document.querySelector(`input[name=ov][value=${S.overlay}]`); if (r) r.checked = true; $('seasonRow').classList.toggle('hide', S.overlay !== 'wall');
-  }
-  live.enable(want); layout(); $('liveTab').classList.toggle('hide', !want);
-  for (const id of ['liveBtn', 'tgLive']) { $(id).classList.toggle('on', want); $(id).setAttribute('aria-pressed', want); }
-  if (want) $('liveTab').click(); else if ($('liveTab').classList.contains('on')) document.querySelector('[data-tab=now]').click();
-  refresh(); await cmp?.liveChanged(true); layout();
+  if (EMBED ? false : want !== (page.ask === 'air')) return;              // another question was asked while the data came
+  if (live && live.on !== want) { live.enable(want); await cmp?.liveChanged(true); }
 }
-let beforeLive = null, toastTimer = 0;
-function toast(text, ms = 6000) { clearTimeout(toastTimer); $('toast').textContent = text; $('toast').classList.toggle('hide', !text); if (text) toastTimer = setTimeout(() => $('toast').classList.add('hide'), ms); }
-function welcome(show) { $('welcome').classList.toggle('hide', !show); if (!show) localStorage.setItem('seenWelcome', '1'); }
-$('welcomeX').onclick = () => welcome(false);
-$('liveBtn').onclick = $('tgLive').onclick = () => liveMode(!live?.on);
 
-// camera positions are relative to the centre of the building (offset x, y(up), z(north)) and scale with its size
-const VIEWS = { front: [[0, 4, 34.5], [0, 0.5, 4.5]], aerial: [[9, 37, 13], [0, 0, 0]], top: [[0, 46, 0.3], [0, -1, 0]],
-                east: [[-38.5, 9, 0], [0, 0.5, 0]], west: [[37.5, 9, 0], [0, 0.5, 0]], back: [[0, 12, -35.5], [0, 0, 0]] };
+// ---------------------------------------------------------------- cameras ------------------------------------------
+// positions relative to the centre of the building (offset x, y(up), z(north)), scaled with its size
+const VIEWS = { front: [[0, 4, 34.5], [0, 0.5, 4.5]], east: [[-38.5, 9, 0], [0, 0.5, 0]], west: [[37.5, 9, 0], [0, 0.5, 0]], back: [[0, 12, -35.5], [0, 0, 0]] };
 // with a front (FRONT_AZ) the views turn with it: "Street" looks at the front, "Left side" / "Right side" / "Back" as seen from the street
-const yaw = -(FRONT_AZ ?? 0) * Math.PI / 180, turn = ([x, y, z]) => [x * Math.cos(yaw) + z * Math.sin(yaw), y, -x * Math.sin(yaw) + z * Math.cos(yaw)];
-function viewAt(name, near = 1) {                           // [camera, target] of a view; near < 1 = closer
-  const asp = innerWidth / innerHeight, [o, tg] = (asp < 0.8 && name === 'aerial' ? [[4, 37, 12], [0, 0, 0]] : VIEWS[name]).map(turn), k = SK, f = near * (asp >= 1 ? 1 : Math.min(1.9, 0.62 / asp + 0.25));      // portrait screens: stand farther back so the whole house fits the width
-  return [new THREE.Vector3(CENTER.x + o[0] * k * f, Math.max(o[1] * k * f, 3), CENTER.z + o[2] * k * f), new THREE.Vector3(CENTER.x + tg[0] * k, CENTER.y + tg[1] * k, CENTER.z + tg[2] * k)];
+const turn = ([x, y, z], a) => new THREE.Vector3(x * Math.cos(a) + z * Math.sin(a), y, -x * Math.sin(a) + z * Math.cos(a));
+const CORNERS = zoneNames.flatMap(zn => geo.zones[zn].flatMap(p => { const z0 = geo.zones_z0 ? geo.zones_z0[zn] : 0; return [m2t(p[0], p[1], z0), m2t(p[0], p[1], z0 + (indoors(zn) ? 2.7 : 0.5))]; }));
+/** Turn of the house: the angle that fits it in the smallest rectangle, so that it lies along the screen. */
+const LIE = (() => { let best = [Infinity, 0, 1]; for (let d = 0; d < 90; d += 0.5) { const a = d * Math.PI / 180, r = CORNERS.map(p => p.x * Math.cos(a) - p.z * Math.sin(a)), b = CORNERS.map(p => p.x * Math.sin(a) + p.z * Math.cos(a)), w = Math.max(...r) - Math.min(...r), h = Math.max(...b) - Math.min(...b); if (w * h < best[0] - 1e-6) best = [w * h, a, w / h]; } return best; })();
+const split = () => cmp?.mode === 'split', freeW = () => split() && !stacked() ? W / 2 : W, freeH = () => split() && stacked() ? H / 2 : H, stacked = () => H > W;
+function viewAt(name) {                                   // [camera, target] of a view
+  if (VIEWS[name]) { const k = SK * Math.max(1, 0.95 / (freeW() / freeH())), a = -(FRONT_AZ ?? 0) * Math.PI / 180, [o, t] = VIEWS[name].map(v => turn(v, a)); return [new THREE.Vector3(CENTER.x + o.x * k, Math.max(o.y * k, 3), CENTER.z + o.z * k), new THREE.Vector3(CENTER.x + t.x * SK, CENTER.y + t.y * SK, CENTER.z + t.z * SK)]; }
+  // from above: the long side of the house along the long side of the screen, the front on the left or at the bottom, and as close as the whole house fits
+  const fw = freeW(), fh = freeH(), wide = fw > fh * 1.05, F = azDir(FRONT_AZ ?? 0), same = Math.abs(LIE[2] - 1) < 0.08;
+  const a = [0, 1, 2, 3].filter(k => same || (k % 2 === 0) === (LIE[2] > 1) === wide).map(k => LIE[1] + k * Math.PI / 2).map(q => [q, Math.max(F.x * Math.sin(q) + F.z * Math.cos(q), -F.x * Math.cos(q) + F.z * Math.sin(q))]).sort((x, y) => y[1] - x[1])[0][0];
+  const dir = turn(name === 'top' ? [0, 1, 0.004] : [0, 1, 0.5], a + (name === 'top' ? 0 : wide ? -0.16 : 0.12)).normalize(), c = new THREE.PerspectiveCamera(FOV, W / H, 0.1, 2000), tg = new THREE.Box3().setFromPoints(CORNERS).getCenter(new THREE.Vector3()); let dist = 30 * SK; tg.y = 0.5;
+  for (let i = 0; i < 9; i++) {
+    c.position.copy(tg).addScaledVector(dir, dist); c.lookAt(tg); c.updateMatrixWorld(); c.updateProjectionMatrix();
+    let x0 = 9, x1 = -9, y0 = 9, y1 = -9; for (const p of CORNERS) { const q = p.clone().project(c); x0 = Math.min(x0, q.x); x1 = Math.max(x1, q.x); y0 = Math.min(y0, q.y); y1 = Math.max(y1, q.y); }
+    const s = Math.max((x1 - x0) / 2 / (fw / W), (y1 - y0) / 2 / (fh / H)) / 0.9, hh = Math.tan(FOV * Math.PI / 360) * dist, right = new THREE.Vector3(1, 0, 0).applyQuaternion(c.quaternion), up = new THREE.Vector3(0, 1, 0).applyQuaternion(c.quaternion); up.y = 0; up.normalize();
+    tg.addScaledVector(right, (x0 + x1) / 2 * hh * W / H).addScaledVector(up, (y0 + y1) / 2 * hh / Math.max(0.5, dir.y)); dist *= s;
+  }
+  return [tg.clone().addScaledVector(dir, dist), tg];
 }
-controls.minDistance = Math.min(5, 5 * SK); controls.maxDistance = 140 * SK; controls.maxPolarAngle = 1.5;      // never inside the ground nor lost in the sky
+let W = 1, H = 1, moved = false;                              // size of the scene; whether the camera was moved by hand
+controls.minDistance = Math.min(1, SK); controls.maxDistance = 140 * SK; controls.maxPolarAngle = 1.5;      // never inside the ground nor lost in the sky
+controls.addEventListener('start', () => { moved = true; if (fly.id) { cancelAnimationFrame(fly.id); fly.id = null; } });
 const settle = () => { controls.enableDamping = false; controls.update(); controls.enableDamping = true; };      // drop what is left of the last drag
-function goView(name) {
-  if (fly.id) { cancelAnimationFrame(fly.id); fly.id = null; }
-  controls.maxPolarAngle = 1.5; settle(); const [p, t] = viewAt(name); camera.position.copy(p); controls.target.copy(t); settle(); }
-function fly(p1, t1) {      // smooth camera flight (~0.7 s, eased); a new flight replaces the previous one
-  if (fly.id) cancelAnimationFrame(fly.id);
-  settle(); fly.to = [p1, t1]; const p0 = camera.position.clone(), t0 = controls.target.clone(), t0s = performance.now();
+function fly(p1, t1, still = CALM.matches) {      // smooth camera flight (~0.6 s, eased); a new flight replaces the previous one
+  if (fly.id) cancelAnimationFrame(fly.id); fly.id = null; settle(); fly.to = [p1, t1];
+  if (still) { camera.position.copy(p1); controls.target.copy(t1); settle(); dirty = true; return; }
+  const p0 = camera.position.clone(), t0 = controls.target.clone(), t0s = performance.now();
   const step = () => {
-    const u = Math.min(1, (performance.now() - t0s) / 700), s = 1 - Math.pow(1 - u, 3);
-    camera.position.lerpVectors(p0, p1, s); controls.target.lerpVectors(t0, t1, s); controls.update();
+    const u = Math.min(1, (performance.now() - t0s) / 600), s = 1 - Math.pow(1 - u, 3);
+    camera.position.lerpVectors(p0, p1, s); controls.target.lerpVectors(t0, t1, s); controls.update(); dirty = true;
     fly.id = u < 1 ? requestAnimationFrame(step) : null;
   };
   step();
 }
-const zoomBy = k => { const [p, t] = fly.id ? fly.to : [camera.position, controls.target]; p.sub(t).multiplyScalar(k).add(t); };      // farther or closer; during a flight, where it lands
-function goBioView(bv) {    // room view: camera at the eye 1 m behind the window (model metre coords; three = m2t(x, z, -y))
-  const e = bv.view.eye, d = bv.view.dir, nl = Math.hypot(d[0], d[1]) || 1, s = 6 / nl;   // look 6 m ahead of the eye
-  controls.maxPolarAngle = Math.PI;       // eye level: the target may be higher than the camera
-  fly(new THREE.Vector3(e[0], e[2], -e[1]), new THREE.Vector3(e[0] + d[0] * s, e[2], -(e[1] + d[1] * s)));
+const zoomBy = k => { const [p, t] = fly.id ? fly.to : [camera.position, controls.target]; p.sub(t).multiplyScalar(k).add(t); dirty = true; };      // farther or closer; during a flight, where it lands
+/** One of the named views, or the eye one metre behind the window of a room (slug of stat.bio_views). */
+function goTo(name, still) {
+  const bv = views().find(v => v.slug === name); S.cam = bv || VIEWS[name] || name === 'top' ? name : 'aerial'; moved = false;
+  controls.maxPolarAngle = bv ? Math.PI : 1.5; camera.fov = bv ? FOV_IN : FOV; lens();       // at eye level the target may be higher than the camera
+  if (bv) { const e = bv.view.eye, d = bv.view.dir, s = 6 / (Math.hypot(d[0], d[1]) || 1); fly(m2t(...e), m2t(e[0] + d[0] * s, e[1] + d[1] * s, e[2]), still); } else fly(...viewAt(S.cam), still);
+  if (bv) { bioPick = bv.slug; applyBioPick(); } refresh();
 }
-document.querySelectorAll('[data-v]').forEach(b => b.onclick = () => goView(b.dataset.v));
-const bioViewControls = $('bioViewControls');
-for (const bv of stat.bio_views || []) {
-  const button = document.createElement('button');
-  button.type = 'button'; button.dataset.bioView = bv.slug; button.textContent = rn(bv.room);
-  button.onclick = () => { bioPick = bv.slug; applyBioPick(); goBioView(bv); };
-  bioViewControls.append(button);
+const PROJECTED = new THREE.Vector3();
+/** Where a point of the scene is on the screen, in pixels of #scene; null behind the camera or while the camera is inside a room. */
+function toScreen(p) { if (inRoom()) return null; PROJECTED.copy(p).project(camera); return Math.abs(PROJECTED.z) > 1 ? null : [(PROJECTED.x + 1) / 2 * W, (1 - PROJECTED.y) / 2 * H]; }
+
+// ---------------------------------------------------------------- size --------------------------------------------
+let twin = null;
+/** Two versions at the same time: this one keeps the left (upright screen: upper) half, the frame with the other one covers the rest. */
+function lens() {
+  const both = split(), st = stacked(), x0 = both && !st ? W / 2 : 0, y0 = both && st ? H / 2 : 0; camera.aspect = W / H;
+  if (both) camera.setViewOffset(W, H, x0 / 2, y0 / 2, W, H); else camera.clearViewOffset(); camera.updateProjectionMatrix(); dirty = true;
+  twin = { w: W, h: H, x: x0 / 2, y: y0 / 2, vw: W - x0, vh: H - y0 }; if (EMBED) return;
+  Object.assign($('twin').style, { left: `${x0}px`, top: `${y0}px`, width: `${W - x0}px`, height: `${H - y0}px`, borderLeftWidth: x0 ? '2px' : 0, borderTopWidth: y0 ? '2px' : 0 });
+  $('tagA').style.cssText = st ? 'left:10px;bottom:calc(50% + 8px)' : `left:${W / 4}px;bottom:12px;transform:translateX(-50%)`; $('tagB').style.cssText = st ? 'left:10px;bottom:8px' : `left:${W * 3 / 4}px;bottom:12px;transform:translateX(-50%)`;
 }
-goView('aerial');
-$('homeBtn').onclick = () => fly(...((controls.maxPolarAngle = 1.5), viewAt('aerial', (live?.on && phone() && innerWidth < innerHeight ? 0.82 : 1) * (cmp?.far || 1))));
-// optional deep link, e.g. index.html#doy=355&hour=15&ov=temp&view=top&ghost=0&labels=0&season=winter_kWh_m2&tab=year
+function resize() {
+  const w = box.clientWidth, h = box.clientHeight; if (!w || !h || w === W && h === H) return; W = w; H = h; renderer.setSize(W, H, false); lens(); tags.touch();
+  if (!EMBED && !moved && !inRoom()) fly(...viewAt(S.cam), true); dirty = true;
+}
+/** The comparison changed the part of the screen this version has. */
+function layout() { lens(); if (!moved && !inRoom()) fly(...viewAt(S.cam), true); }
+
+// ---------------------------------------------------------------- pointer: a tap on a room chooses it; in the question of the air, a tap on an opening opens or shuts it
+const ray = new THREE.Raycaster();
+function zoneUnder(e) { const r = renderer.domElement.getBoundingClientRect(); ray.setFromCamera(new THREE.Vector2((e.clientX - r.left) / r.width * 2 - 1, 1 - (e.clientY - r.top) / r.height * 2), camera); return ray.intersectObjects(zoneNames.map(zn => zoneMeshes[zn].mesh))[0]?.object.userData.zone ?? null; }
 {
-  const q = new URLSearchParams(location.hash.slice(1));
-  if (q.get('doy')) S.doy = +q.get('doy');
-  if (q.get('hour')) S.hour = +q.get('hour');
-  if (q.get('ov')) { S.overlay = q.get('ov'); const r = document.querySelector(`input[name=ov][value=${S.overlay}]`); if (r) r.checked = true; }
-  if (q.get('model')) setModel(q.get('model'));
-  if (q.get('season')) { S.season = q.get('season'); document.querySelectorAll('[data-s]').forEach(x => x.classList.toggle('on', x.dataset.s === S.season)); }
-  if (q.get('view') && VIEWS[q.get('view')]) goView(q.get('view'));
-  if (q.get('bio')) { const bv = (stat.bio_views || []).find(v => v.slug === q.get('bio')); if (bv && bv.view) { bioPick = bv.slug; applyBioPick(); goBioView(bv); } }
-  if (q.get('ghost') === '0') $('ghost').checked = false;
-  if (q.get('labels') === '0') $('labels').checked = false;
-  if (q.get('live')) liveMode(true);
-  if (q.get('tab')) document.querySelector(`[data-tab=${q.get('tab')}]`)?.click();
-  $('seasonRow').classList.toggle('hide', S.overlay !== 'wall');
+  const cvs = renderer.domElement; let down = null, tick = 0;
+  cvs.addEventListener('pointerdown', e => { down = [e.clientX, e.clientY]; });
+  cvs.addEventListener('pointerup', e => { if (!down || Math.hypot(e.clientX - down[0], e.clientY - down[1]) > 6 || inRoom()) return; down = null; if (live?.on && live.tap(e)) return; const zn = zoneUnder(e); if (zn) page.pick(zn); });
+  cvs.addEventListener('pointermove', e => { if (e.pointerType !== 'mouse' || e.buttons || inRoom() || performance.now() - tick < 40) return; tick = performance.now(); const near = live?.on && live.over(e); cvs.style.cursor = near ? 'pointer' : ''; tags.heat(near ? null : zoneUnder(e)); dirty = true; });
+  cvs.addEventListener('pointerleave', () => { tags.heat(null); dirty = true; });
 }
 
-// show / hide the two side panels; on phones, tablets and low windows they are sheets, one open at a time (same query in index.html)
-function phone() { return matchMedia('(max-width: 1000px), (max-height: 500px)').matches; }
-const PANELS = [['tgLeft', 'left'], ['tgRight', 'right']], shut = id => $(id).classList.contains('hide');
-function sheetOpen() { return phone() && !(shut('left') && shut('right')); }
-function mark(btn, panel) { $(btn).textContent = $(btn).textContent.replace(/ ?[▾▸]/, '') + (phone() ? '' : shut(panel) ? ' ▸' : ' ▾'); $(btn).setAttribute('aria-expanded', !shut(panel)); $(btn).classList.toggle('on', phone() && !shut(panel)); }
-function setPanel(btn, panel, hide) { $(panel).classList.toggle('hide', hide); mark(btn, panel); if (!hide && phone()) live?.closeCard(); layout(); }
-function closeAll() { PANELS.forEach(([bt, p]) => setPanel(bt, p, true)); }
-/** The house stays in the middle of the part of the screen that no panel covers; so do the bars. */
-function layout() {
-  if (EMBED) return;
-  const w = innerWidth, h = innerHeight, sheets = phone(), size = id => shut(id) ? { width: 0, height: 0 } : $(id).getBoundingClientRect(); let l = 0, r = 0, b = 0; const both = cmp?.mode === 'split', css = document.documentElement.style;
-  css.setProperty('--live', `${sheets && live?.on ? size('liveBar').height + 8 : 0}px`); css.setProperty('--legend', `${!sheets && $('legend').style.display !== 'none' ? $('legend').offsetHeight + 8 : 0}px`);
-  if (!sheets) { l = shut('left') ? 0 : size('left').width + 10; r = shut('right') ? 0 : size('right').width + 10; if (w - l - r < 260) l = r = 0; }
-  else if (w > h) { r = Math.max(size('left').width, size('right').width); if (!r) l = Math.min(340, w * 0.46); }      // the legend and the live bar are on the left
-  else b = Math.max(size('left').height, size('right').height, (live?.on ? size('liveBar').height + 8 : 0) + size('strip').height) - 110;                                // 110: the top bar and the legend
-  // two versions at the same time: this one keeps the left (upright phone: upper) half of the free part, the frame with the other one covers the rest
-  if (!sheets) b = shut('strip') ? 0 : (size('strip').height + ($('legend').style.display !== 'none' ? $('legend').offsetHeight : 0)) * 0.7; else if (h > w) b += 110 - Math.min(110, $('legend').getBoundingClientRect().bottom);
-  const stack = both && h > w && sheets, top = sheets ? $('legend').getBoundingClientRect().bottom + 4 : 60, free = w - l - r, mx = l + free / 2, floor = h - (live?.on ? size('liveBar').height + 8 : 0) - size('strip').height - 8, my = (top + floor) / 2, cx = both && !stack ? l + free / 4 : l + free / 2, cy = stack ? (top + my) / 2 : (h - b) / 2;
-  if (both || l || r || b) { camera.aspect = w / h; camera.setViewOffset(w, h, w / 2 - cx, h / 2 - cy, w, h); } else { camera.clearViewOffset(); camera.aspect = w / h; } camera.updateProjectionMatrix();
-  const x0 = both && !stack ? mx : 0, y0 = stack ? my : 0, bx = both && !stack ? l + free * 3 / 4 : cx, by = stack ? (my + floor) / 2 : cy; twin = { w, h, x: w / 2 - bx + x0, y: h / 2 - by + y0, vw: w - x0, vh: h - y0 };
-  Object.assign($('twin').style, { left: `${x0}px`, top: `${y0}px`, width: `${w - x0}px`, height: `${h - y0}px`, borderLeftWidth: x0 ? '2px' : 0, borderTopWidth: y0 ? '2px' : 0 });
-  $('tagA').style.cssText = stack ? `left:10px;top:${top + 6}px` : `left:${l + free / 4}px;top:${sheets ? 64 : 52}px;transform:translateX(-50%)`; $('tagB').style.cssText = stack ? `left:10px;top:${my + 8}px` : `left:${l + free * 3 / 4}px;top:${sheets ? 64 : 52}px;transform:translateX(-50%)`;
-  css.setProperty('--mid', `${(l + w - r) / 2}px`); css.setProperty('--free', `${w - l - r}px`);
-}
-let twin = null;
-function resize() { renderer.setSize(innerWidth, innerHeight); PANELS.forEach(([b, p]) => mark(b, p)); layout(); }
-let wasPhone = phone();
-addEventListener('resize', () => { if (phone() !== wasPhone) { wasPhone = phone(); PANELS.forEach(([b, p]) => setPanel(b, p, wasPhone)); applyStatic(); } resize(); });
-new ResizeObserver(layout).observe($('left')); new ResizeObserver(layout).observe($('right')); new ResizeObserver(layout).observe($('liveBar')); new ResizeObserver(layout).observe($('legend')); new ResizeObserver(layout).observe($('strip'));
-for (const [btn, panel] of PANELS) $(btn).onclick = () => {
-  const hide = !shut(panel);
-  if (phone() && !hide) for (const [b2, p2] of PANELS) if (p2 !== panel) setPanel(b2, p2, true);
-  setPanel(btn, panel, hide);
-};
-document.querySelectorAll('.closeSheet').forEach(b => { b.onclick = closeAll; });
-if (phone()) closeAll(); else if (innerWidth < 1200) setPanel('tgRight', 'right', true);
-resize(); refresh();
-{
-  // a short tap on the 3D view (not a drag or a pinch) closes the open sheet
-  let down = null;
-  renderer.domElement.addEventListener('pointerdown', e => { down = { x: e.clientX, y: e.clientY, t: performance.now() }; });
-  renderer.domElement.addEventListener('pointerup', e => {
-    if (down && phone() && performance.now() - down.t < 350 && Math.hypot(e.clientX - down.x, e.clientY - down.y) < 8) closeAll();
-    down = null;
-  });
-  if (matchMedia('(pointer: coarse)').matches) {
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));          // phones: sharper than 1x but far cheaper than 3x
-    renderer.shadowMap.type = THREE.PCFShadowMap;
-  }
-}
-// ---- static text of the page (data-pt holds the Portuguese, the original HTML is the English) and the language buttons
-function applyStatic() {
-  document.documentElement.lang = LANG === 'pt' ? 'pt-BR' : 'en';
-  document.title = X('House - sun, shadows, light, wall energy and comfort through the year', 'Casa - sol, sombras, luz, energia nas paredes e conforto ao longo do ano');
-  document.querySelectorAll('[data-pt]').forEach(el => { if (el.dataset.en === undefined) el.dataset.en = el.innerHTML; el.innerHTML = LANG === 'pt' ? el.dataset.pt : el.dataset.en; });
-  for (const [btn, panel, en, pt] of [['tgLeft', 'left', 'Controls', 'Controles'], ['tgRight', 'right', 'Results', 'Resultados']])
-    { $(btn).textContent = X(en, pt); mark(btn, panel); }
-  document.querySelectorAll('.closeSheet').forEach(b => b.setAttribute('aria-label', X('Close', 'Fechar')));
-  for (const [id, en, pt] of [['doy', 'Day of the year', 'Dia do ano'], ['hour', 'Time of day', 'Hora do dia'], ['speed', 'Speed', 'Velocidade'], ['homeBtn', 'Back to the first view', 'Voltar à vista inicial'], ['welcomeX', 'Close', 'Fechar'], ['view', '3D view of the house', 'Vista 3D da casa']]) $(id).setAttribute('aria-label', X(en, pt));
-  $('homeBtn').title = X('Back to the first view', 'Voltar à vista inicial');
-  document.querySelectorAll('[data-pt]').forEach(el => { if (CUR !== 'R$') el.innerHTML = el.innerHTML.replaceAll('R$', CUR); });
-  const south = stat.site.south;
-  const setB = (sel, en, pt) => { const b = document.querySelector(sel); if (b) b.innerHTML = X(en, pt); };
-  setB('[data-p="355,12"]', south ? 'Summer sun<br>21 Dec' : 'Winter sun<br>21 Dec', south ? 'Sol de verão<br>21 dez' : 'Sol de inverno<br>21 dez');
-  setB('[data-p="172,12"]', south ? 'Winter sun<br>21 Jun' : 'Summer sun<br>21 Jun', south ? 'Sol de inverno<br>21 jun' : 'Sol de verão<br>21 jun');
-  if (!PROJ.has_street) {
-    setB('[data-v="front"]', 'North side', 'Lado norte'); setB('[data-v="east"]', 'East side', 'Lado leste');
-    setB('[data-v="west"]', 'West side', 'Lado oeste'); setB('[data-v="back"]', 'South side', 'Lado sul');
-  }
-  const di = Math.round(((FRONT_AZ ?? 0) % 360 + 360) % 360 / 45) % 8;           // the front's nearest of 8 compass directions
-  const side = X(['north', 'north-east', 'east', 'south-east', 'south', 'south-west', 'west', 'north-west'][di], ['norte', 'nordeste', 'leste', 'sudeste', 'sul', 'sudoeste', 'oeste', 'noroeste'][di]);
-  const orient = FRONT_AZ !== null ? X(`The street (front) is on the ${side} side.`, `A rua (frente) fica no lado ${side}.`)
-    : X('North is toward the camera in the “North side” view.', 'O norte fica voltado para a câmera na vista “Lado norte”.');
-  $('hint').innerHTML = (matchMedia('(pointer: coarse)').matches ? X('One finger rotates, two fingers pinch to zoom and move.', 'Um dedo gira; dois dedos ampliam (pinça) e movem.')
-    : X('Drag to rotate, wheel to zoom, right-drag to move.', 'Arraste para girar, role para ampliar, arraste com o botão direito para mover.')) + ' ' + orient;
-  $('langPT').classList.toggle('on', LANG === 'pt'); $('langEN').classList.toggle('on', LANG === 'en');
-  compassText().forEach(([tx], i) => setSprite(compassSprites[i], tx));
-  zoneNames.forEach(zn => setSprite(zoneMeshes[zn].sprite, rn(zn)));
-  renderModelNotes(); cmp?.relabel();
-  const pdf = $('pdfLink'); pdf.textContent = phone() ? 'PDF' : X('PDF report', 'Relatório em PDF'); pdf.href = LANG === 'pt' ? 'reports/Relatorio_Casa.pdf' : 'reports/House_Report.pdf';
-}
+// ---------------------------------------------------------------- language, and what the address asks for ---------
 function setLang(l) {
   LANG = l; SC = stat.scales[l]; if (!EMBED) localStorage.setItem('lang', l);
-  for (const bv of stat.bio_views || []) { const button = bioViewControls.querySelector(`[data-bio-view="${bv.slug}"]`); if (button) button.textContent = rn(bv.room); }
-  applyStatic(); buildYear(); buildGood(); buildMat(); buildUp(); buildBio(); buildMeth(); updateModelKey(); live?.relabel(); refresh();
+  compassText().forEach(([t], i) => compassMarks[i].set(t)); sunMarks.forEach(q => q.m.set(q.text()));
+  page.relabel(); for (const k of Object.keys(BUILD)) build(k); live?.relabel(); cmp?.relabel(); refresh();
 }
-$('langPT').onclick = () => setLang('pt'); $('langEN').onclick = () => setLang('en');
-fetch('reports/Relatorio_Casa.pdf', { method: 'HEAD' }).then(r => { if (!r.ok) $('pdfLink').style.display = 'none'; }).catch(() => { $('pdfLink').style.display = 'none'; });
-applyStatic(); refresh();
-if (!EMBED && !localStorage.getItem('seenWelcome') && !/live|cmp=/.test(location.hash)) welcome(true);
-window.__viewer = { stat, hourly, mirror, marks: list => { frameMarks?.removeFromParent(); frameMarks = frames(list); scene.add(frameMarks); }, get cmp() { return cmp; }, liveMode, get live() { return live; }, setLang, setModel, refresh, sunLine, CENTER, SK, get LANG() { return LANG; }, get bioPick() { return bioPick; }, S, camera, controls, pathGroup, sun, hideable, zoneMeshes, house, engineGroups };      // handle for tools/test_viewer.py
-let lastFrame = performance.now(), frameMarks = null, mirrored = '';
+fetch('reports/Relatorio_Casa.pdf', { method: 'HEAD' }).then(r => { hasPdf = r.ok; if (r.ok) page.relabel(); }).catch(() => {});
+sunMarks.forEach(q => q.m.set(q.text()));
+// optional deep link, e.g. index.html#doy=355&hour=15&ask=temp&view=top&ghost=0&labels=0&room=Kitchen ; the older names (ov, tab, live, bio) still work
+{
+  const num = (k, lo, hi) => { const v = +HASH.get(k); if (HASH.get(k) && Number.isFinite(v)) S[k] = clamp(v, lo, hi); }; num('doy', 1, 365); num('hour', 0, 23.75);
+  for (const [k, s] of [['ghost', 'ghost'], ['labels', 'names'], ['shadows', 'shadows'], ['path', 'path'], ['hint', 'hint']]) if (HASH.has(k)) S[s] = HASH.get(k) !== '0';
+  if (facadeKeys().includes(HASH.get('season'))) S.season = HASH.get('season'); if (HASH.has('room')) S.room = zoneMeshes[HASH.get('room')] ? HASH.get('room') : ''; else S.room = [...zoneNames].filter(indoors).sort((a, b) => (kindOf(b) === 'bedroom') - (kindOf(a) === 'bedroom') || zoneMeshes[b].area - zoneMeshes[a].area)[0] || '';
+  if (HASH.has('menu')) page.setMenu(HASH.get('menu') !== '0'); if (HASH.get('model')) setModel(HASH.get('model'));
+}
+function facadeKeys() { return ['annual_kWh_m2', 'summer_kWh_m2', 'winter_kWh_m2']; }
+resize(); goTo(HASH.get('bio') || HASH.get('view') || 'aerial', true); new ResizeObserver(resize).observe(box);
+if (!EMBED) {
+  await page.choose(HASH.get('ask') || (HASH.get('live') ? 'air' : HASH.get('tab') || (HASH.get('ov') === 'none' ? 'sun' : HASH.get('ov')) || 'sun')); if (HASH.get('ov') === 'none' || HASH.get('plain')) { S.plain = true; S.overlay = 'none'; }
+  setTimeout(() => { if (!live && !COARSE) loadLive().then(() => refresh()).catch(() => { liveLoading = null; }); }, 1500);      // so that "doors and windows" is ready in the questions of this hour
+}
+refresh();
+window.__viewer = { stat, hourly, mirror, marks: list => { frameMarks?.removeFromParent(); frameMarks = frames(list); scene.add(frameMarks); dirty = true; }, get cmp() { return cmp; }, liveMode: v => EMBED ? liveMode(v) : page.choose(v ? 'air' : 'sun'), page, get live() { return live; }, setLang, setModel, refresh, goTo, sunLine, CENTER, SK, get LANG() { return LANG; }, S, camera, controls, renderer, pathGroup, sun, hideable, zoneMeshes, house, tags, engineGroups };      // handle for tools/test_viewer.py
+
+// ---------------------------------------------------------------- drawing: only when something changed ------------
+let lastFrame = performance.now(), frameMarks = null, mirrored = '', drawnAt = 0, fence = null, cost = 0;      // cost: ms that one picture takes on this computer
+const resting = () => !!fence && performance.now() - drawnAt > 50 || cost >= 50 && performance.now() - drawnAt < cost * 4;      // a slow computer has just drawn: the clicks go before the next step of what moves by itself
+/** The camera is where the last picture was taken from: closer than the eye can tell (1 mm, 0.001°). */
+const still = () => seen.elements.every((e, i) => Math.abs(e - camera.matrixWorld.elements[i]) < (i < 12 ? 2e-5 : 1e-3 * SK));
+const seen = new THREE.Matrix4(), northAt = new THREE.Vector3();
+/** The picture is ready some time after render(): the graphics card, or the processor in its place, works in line. Asks whether it is ready and keeps the time it took. */
+function drawn() {
+  if (!fence) return; const gl = renderer.getContext(), st = gl.clientWaitSync(fence, 0, 0), ms = performance.now() - drawnAt; if (st === gl.TIMEOUT_EXPIRED && ms < 10000) return;
+  gl.deleteSync(fence); fence = null; if (!document.hidden) cost = cost * 0.5 + Math.min(2500, ms) * 0.5;
+}
+function draw() {
+  camera.updateMatrixWorld(); renderer.render(scene, camera); tags.frame({ camera, names: S.names && !inRoom(), selected: S.room }); dirty = false; drawnAt = performance.now(); if (!EMBED) { const gl = renderer.getContext(); if (fence) gl.deleteSync(fence); fence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0); gl.flush(); } seen.copy(camera.matrixWorld);
+  const n = document.querySelector('.north'); if (n) { const a = northAt.copy(CENTER).project(camera).toArray(), b = northAt.copy(CENTER).setZ(CENTER.z + 4 * SK).project(camera); n.style.transform = `rotate(${Math.atan2(-(b.y - a[1]) * H, (b.x - a[0]) * W) * 180 / Math.PI}deg)`; }
+}
 /** In the frame of a comparison: takes the camera, the clock, the language and what to show from the page around it, and draws one frame. */
 function mirror(m, dt, now) {
-  camera.position.copy(m.camera.position); camera.quaternion.copy(m.camera.quaternion); camera.fov = m.camera.fov; controls.target.copy(m.target);
+  S.cam = m.s.cam; resize(); camera.position.copy(m.camera.position); camera.quaternion.copy(m.camera.quaternion); camera.fov = m.camera.fov; controls.target.copy(m.target);
   const v = m.view; if (v) { camera.aspect = v.w / v.h; camera.setViewOffset(v.w, v.h, v.x, v.y, v.vw, v.vh); } camera.updateProjectionMatrix();
-  const L = live?.on, key = JSON.stringify([L ? 0 : [m.doy, m.hour, m.overlay, m.season, m.fig], m.boxes]);
-  if (m.lang !== LANG) setLang(m.lang);
-  if (key !== mirrored) {
-    mirrored = key; for (const [id, on] of m.boxes) $(id).checked = on; pathGroup.visible = $('sunpath').checked;
-    if (!L) { figShown = m.fig; S.doy = m.doy; S.hour = m.hour; S.season = m.season; S.overlay = m.overlay === 'fig' ? 'none' : m.overlay; } refresh();
-  }
-  live?.frame(dt, now); if (m.draw) { layoutLabels(); renderer.render(scene, camera); }
+  const key = JSON.stringify([m.s, m.fig]); if (m.lang !== LANG) setLang(m.lang);
+  if (key !== mirrored) { mirrored = key; figShown = m.fig; const t = live?.on ? { doy: S.doy, hour: S.hour } : {}; Object.assign(S, m.s, t); if (S.overlay === 'fig') S.overlay = 'none'; refresh(); }
+  live?.frame(dt, now); if (m.draw) draw();
 }
 if (!EMBED) {
-  renderer.setAnimationLoop(now => { const dt = Math.min(0.1, (now - lastFrame) / 1000); lastFrame = now; live?.frame(dt, now); if (!fly.id) controls.update(); if (cmp && !cmp.follow(dt, now)) return; layoutLabels(); renderer.render(scene, camera); });
-  createCompare({ S, $, stat, hourly, scene, camera, controls, zoneNames, zoneMeshes, roomOf, m2t, setSprite, ramp, toLinear, X, nf, rn, esc, CUR, lang: () => LANG, live: () => live, legend: setLegend, refresh, layout, phone, zoom: zoomBy, toast, twinView: () => twin,
-    openTab: t => { $('cmpTab').classList.remove('hide'); document.querySelector(`[data-tab=${t}]`).click(); if (phone()) closeAll(); setPanel('tgRight', 'right', false); $('right').scrollTop = 0; }, started: () => { if (phone()) closeAll(); } }).then(c => {
-    cmp = c; if (!c) return; $('cmpTab').classList.toggle('hide', !c.others.length); layout(); refresh();
-    const want = new URLSearchParams(location.hash.slice(1)).get('cmp'), v = want && c.others.find(q => q.id === want || q.version === want); if (v) c.start(v.id);      // deep link index.html#cmp=v33
+  document.addEventListener('visibilitychange', () => { if (fence) renderer.getContext().deleteSync(fence); fence = null; });      // the time in another tab is not the time of a picture
+  renderer.setAnimationLoop(now => {
+    const gone = now - lastFrame, dt = Math.min(0.1, gone / 1000); lastFrame = now; drawn();
+    // without a good graphics card the moving air would take the whole computer and the clicks would wait in line: there it moves in steps
+    if (live?.frame(dt, now) && !resting()) dirty = true;
+    if (!fly.id) for (let n = Math.min(60, Math.max(1, Math.round(gone / 16.7))); n; n--) controls.update(); camera.updateMatrixWorld();      // the camera glides to a stop in the same time on any computer
+    const changed = dirty || now - drawnAt > Math.max(1000, cost * 4) || !still(); if (cmp && !cmp.follow(dt, now, changed)) return; if (changed) draw();
+  });
+  createCompare({ S, $, stat, hourly, scene, camera, controls, page, zoneNames, zoneMeshes, roomOf, paint: paintRoom, empty: () => theme().empty, X, nf, rn, esc, CUR, lang: () => LANG, live: () => live, refresh, layout, twinView: () => twin }).then(c => {
+    cmp = c; if (!c) return; layout(); page.relabel(); refresh();
+    const want = HASH.get('cmp'), v = want && c.others.find(q => q.id === want || q.version === want); if (v) page.choose('cmp').then(() => c.start(v.id)); else if (HASH.get('ask') === 'cmp' || HASH.get('tab') === 'cmp') page.choose('cmp');      // deep link index.html#cmp=v33
   }).catch(e => console.warn('compare', e));
 }
